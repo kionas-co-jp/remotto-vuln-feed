@@ -6,15 +6,33 @@
 #   match           how a Remotto endpoint reports the product (shipped in the
 #                   feed); a Software matcher's `version` converts the reported
 #                   version to the vendor's notation (`java_update`)
-#   cve             CVE "affected" entries, by vendor/product (case-insensitive)
+#   cve             CVE "affected" entries, by vendor/product (case-insensitive);
+#                   with `fixed_only = true` only entries that list fixed
+#                   versions and no affected range
 #   cpe             CPE 2.3 "vendor:product" names; also attaches NVD's ranges
 #                   to CVEs whose CNA gave none
 #   versions        how the CNA writes versions: CVE JSON ranges (default) or
 #                   `latest_per_line`, the newest affected version of each line
+#   years           what a version bound starting with a four-digit year is:
+#                   a version (default), `skip` (not a version of the product)
+#                   or `short` (the installed version with a two-digit year)
+#   released        [release line, year it came out] pairs. A record cannot
+#                   name the fix of a line that came out after it was
+#                   published: such a bound is another product's version and
+#                   is dropped. Add each new line; unlisted newer lines are
+#                   not judged
+#   esr_lines       versions X.Y with Y above 0 are extended support releases
+#                   of line X; a record that does not name a supported line
+#                   leaves it unaffected (src/esr.rs)
 #   msrc            MSRC CVRF product names (with --msrc); only products whose
 #                   fixed builds compare with what endpoints report
+#   msrc_builds     `office_mac`: MSRC's builds are converted to the versions
+#                   endpoints report
 #   office_channels channels and editions of the Microsoft 365 Apps security
-#                   release notes whose fixed builds apply (with --msrc)
+#                   release notes whose fixed builds apply (with --msrc); with
+#                   `msrc`, a CVE the notes omit counts from the build MSRC
+#                   names (one channel only) or else from the first release
+#                   on or after the day MSRC published it
 #
 # Every other CPE "vendor:product" with version ranges (from the CNA, CISA or
 # NVD) becomes an inferred product of the "main" channel: its names come from
@@ -31,6 +49,8 @@
 #   publishers = ["Publisher Inc."] # accepted besides the CPE vendor
 #   name = "Display Name"
 #   disabled = true                 # stop matching (false positives)
+#   years = "skip"                  # as for products: version bounds that
+#                                   # start with a four-digit year
 #   curated = true                  # reviewed: no longer shown as inferred
 #
 # Linux packages and releases are not listed: Debian, Ubuntu, RHEL,
@@ -43,15 +63,18 @@
 #
 # Not curated yet, because their records cannot be compared with what
 # endpoints report: Zoom ("see references" instead of versions), the Python
-# Windows installer (DisplayVersion 3.12.4150.0 encodes the release level),
-# Office for Mac (MSRC builds such as 16.114.26101123 against bundle version
-# 16.114) and Visual Studio (MSRC 17.14.42 against installer builds
-# 17.14.36xxx).
+# Windows installer (DisplayVersion 3.12.4150.0 encodes the release level)
+# and Visual Studio (MSRC 17.14.42 against installer builds 17.14.36xxx).
 
 [[product]]
 key = "macos"
 name = "macOS"
 cve = [{ vendor = "Apple", product = "macOS" }]
+# "Security Update 2021-004" for older releases is listed as "below 2021".
+years = "skip"
+# Apple's records of 2020 to 2022 list iOS, watchOS and tvOS versions under
+# macOS ("below 15.1" in 2021).
+released = [[10, 2001], [11, 2020], [12, 2021], [13, 2022], [14, 2023], [15, 2024], [26, 2025], [27, 2026]]
 match = [{ type = "macos" }]
 
 [[product]]
@@ -68,7 +91,9 @@ match = [
 key = "microsoft-edge"
 name = "Microsoft Edge"
 cve = [{ vendor = "Microsoft", product = "Microsoft Edge (Chromium-based)" }]
-msrc = ["Microsoft Edge (Chromium-based)"]
+# Extended Stable installs report the same program with builds of the
+# previous major version, which MSRC lists under a name of their own.
+msrc = ["Microsoft Edge (Chromium-based)", "Microsoft Edge (Chromium-based) Extended Stable"]
 match = [
     { type = "software", platform = "windows", sources = ["registry"], names = ["Microsoft Edge"], publishers = ["Microsoft"] },
     { type = "software", platform = "macos", package_names = ["com.microsoft.edgemac"] },
@@ -103,10 +128,12 @@ match = [
 # the monthly security release notes list (MSRC links to them instead).
 # Each edition is a product of its own: their build lines are unrelated, and
 # a line that appears later (LTSC 2021 moved from 14332 to 14334) must not
-# look like an old line of another edition.
+# look like an old line of another edition. The notes omit some CVEs, mostly
+# those published between two Patch Tuesdays: MSRC names them.
 [[product]]
 key = "microsoft-365-apps"
 name = "Microsoft 365 Apps / Office (retail)"
+msrc = ["Microsoft 365 Apps for Enterprise for 32-bit Systems", "Microsoft 365 Apps for Enterprise for 64-bit Systems"]
 office_channels = [
     "Current Channel", "Monthly Channel", "Monthly Enterprise Channel", "Semi-Annual",
     "Office 2016 Retail", "Office 2019 Retail", "Office 2021 Retail", "Office 2024 Retail",
@@ -119,16 +146,19 @@ match = [
 [[product]]
 key = "microsoft-office-2019-volume"
 name = "Microsoft Office 2019 (volume licensed)"
+msrc = ["Microsoft Office 2019 for 32-bit editions", "Microsoft Office 2019 for 64-bit editions"]
 office_channels = ["Office 2019 Volume Licensed"]
 match = [
     { type = "software", platform = "windows", sources = ["registry"], names = ["Microsoft Office Professional Plus 2019*- *", "Microsoft Office Standard 2019*- *"], publishers = ["Microsoft"] },
 ]
 
-# LTSC editions: MSRC lists their fixed builds per CVE.
+# LTSC editions: the release notes list their builds since each edition
+# appeared; MSRC names builds only since September 2026.
 [[product]]
 key = "microsoft-office-ltsc-2021"
 name = "Microsoft Office LTSC 2021"
 msrc = ["Microsoft Office LTSC 2021 for 32-bit editions", "Microsoft Office LTSC 2021 for 64-bit editions"]
+office_channels = ["Office LTSC 2021 Volume Licensed"]
 match = [
     { type = "software", platform = "windows", sources = ["registry"], names = ["Microsoft Office LTSC*2021*"], publishers = ["Microsoft"] },
 ]
@@ -137,8 +167,21 @@ match = [
 key = "microsoft-office-ltsc-2024"
 name = "Microsoft Office LTSC 2024"
 msrc = ["Microsoft Office LTSC 2024 for 32-bit editions", "Microsoft Office LTSC 2024 for 64-bit editions"]
+office_channels = ["Office LTSC 2024 Volume Licensed"]
 match = [
     { type = "software", platform = "windows", sources = ["registry"], names = ["Microsoft Office LTSC*2024*"], publishers = ["Microsoft"] },
+]
+
+# Office for Mac: the subscription and LTSC editions share their builds.
+# Each app is a bundle of its own, updated together with the others; MSRC
+# lists the suite, so an outdated app shows the CVEs of the whole suite.
+[[product]]
+key = "microsoft-office-mac"
+name = "Microsoft Office for Mac"
+msrc = ["Microsoft Office 365 for Mac", "Microsoft Office LTSC for Mac 2021", "Microsoft Office LTSC for Mac 2024"]
+msrc_builds = "office_mac"
+match = [
+    { type = "software", platform = "macos", package_names = ["com.microsoft.Word", "com.microsoft.Excel", "com.microsoft.Powerpoint", "com.microsoft.Outlook", "com.microsoft.onenote.mac"] },
 ]
 
 # Oracle lists the newest affected version of each supported release line
@@ -166,6 +209,8 @@ key = "mozilla-firefox"
 name = "Mozilla Firefox"
 cve = [{ vendor = "Mozilla", product = "Firefox" }]
 cpe = ["mozilla:firefox"]
+# The macOS app is the same bundle for the regular and the ESR release.
+esr_lines = true
 match = [
     { type = "software", platform = "windows", sources = ["registry"], names = ["Mozilla Firefox*"], exclude_names = ["Mozilla Firefox ESR*"] },
     { type = "software", platform = "macos", package_names = ["org.mozilla.firefox"] },
@@ -174,8 +219,14 @@ match = [
 [[product]]
 key = "mozilla-firefox-esr"
 name = "Mozilla Firefox ESR"
-cve = [{ vendor = "Mozilla", product = "Firefox ESR" }]
+# Mozilla's records name "Firefox ESR" until 2024; since 2025 "Firefox"
+# lists the first fixed version of every line, ESR lines included.
+cve = [
+    { vendor = "Mozilla", product = "Firefox ESR" },
+    { vendor = "Mozilla", product = "Firefox", fixed_only = true },
+]
 cpe = ["mozilla:firefox_esr"]
+esr_lines = true
 match = [
     { type = "software", platform = "windows", sources = ["registry"], names = ["Mozilla Firefox ESR*"] },
 ]
@@ -185,6 +236,7 @@ key = "mozilla-thunderbird"
 name = "Mozilla Thunderbird"
 cve = [{ vendor = "Mozilla", product = "Thunderbird" }]
 cpe = ["mozilla:thunderbird"]
+esr_lines = true
 match = [
     { type = "software", platform = "windows", sources = ["registry"], names = ["Mozilla Thunderbird*"] },
     { type = "software", platform = "macos", package_names = ["org.mozilla.thunderbird"] },
@@ -199,6 +251,8 @@ cve = [
     { vendor = "Adobe", product = "Acrobat Reader DC" },
 ]
 cpe = ["adobe:acrobat_reader_dc"]
+# Records of 2019-2021 write 20.013.20074 as "2020.013.20074".
+years = "short"
 match = [
     { type = "software", platform = "windows", sources = ["registry"], names = ["Adobe Acrobat Reader*", "Adobe Acrobat (64-bit)"], publishers = ["Adobe"] },
     { type = "software", platform = "macos", package_names = ["com.adobe.Reader"] },
@@ -295,7 +349,35 @@ cpe = "python:python"
 # level, so 3.12.4 would compare as newer than every 3.12 fix.
 disabled = true
 
+# "windows" is no vendor: Microsoft's Media Player would be this product.
+[[override]]
+cpe = "windows:media_player"
+disabled = true
+
+# NVD names Office releases by year ("2002" for Office XP, "2016"), which
+# every 16.0 build an endpoint reports would fall below.
+[[override]]
+cpe = "microsoft:excel"
+years = "skip"
+
+[[override]]
+cpe = "microsoft:word"
+years = "skip"
+
+[[override]]
+cpe = "microsoft:powerpoint"
+years = "skip"
+
+[[override]]
+cpe = "microsoft:outlook"
+years = "skip"
+
 # Program names that differ from the CPE dictionary's titles.
+# The Store app "Notepad" is Windows Notepad, not the Notepad-- project.
+[[override]]
+cpe = "microsoft:windows_notepad"
+names = ["Notepad", "Windows Notepad"]
+
 [[override]]
 cpe = "opera:opera_browser"
 names = ["Opera Stable", "Opera"]

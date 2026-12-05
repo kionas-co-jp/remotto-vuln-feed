@@ -2,9 +2,17 @@
 //! "Release notes for Microsoft 365 Apps Security Updates": each Patch
 //! Tuesday lists the fixed build of every update channel and edition
 //! ("Current Channel: Version 2609 (Build 20430.20182)") and the CVEs it
-//! fixes. MSRC names no builds for these products.
+//! fixes. MSRC names no builds for these products, or one channel's only.
+//!
+//! The notes omit some CVEs that MSRC lists for these products, mostly ones
+//! published between two Patch Tuesdays. When MSRC names the fixed build of
+//! an edition with a single update channel (Office LTSC), that build counts.
+//! Otherwise, Office builds being cumulative, such a CVE counts as fixed by
+//! the first release on or after the day MSRC published it; until that
+//! release appears in the notes it is left out.
 use crate::catalog::Catalog;
 use crate::feed::{Affected, Span, VersionScheme};
+use crate::sources::OfficeCve;
 use anyhow::Result;
 use chrono::NaiveDate;
 use std::{collections::BTreeMap, path::Path};
@@ -158,9 +166,48 @@ fn spans(release: &Release, channels: &[String]) -> Vec<Span> {
     spans
 }
 
-/// Fixes of every CVE for the catalog products with `office_channels`,
-/// from the first release listing it.
-pub fn affected(catalog: &Catalog, releases: &[Release]) -> Vec<Affected> {
+fn entry(cve: &str, product: &str, release: &Release, channels: &[String]) -> Option<Affected> {
+    let spans = spans(release, channels);
+    if spans.is_empty() {
+        return None;
+    }
+    let mut fixes: Vec<(u32, u32)> = release
+        .builds
+        .iter()
+        .filter(|(label, _, _)| listed(channels, label))
+        .map(|(_, major, minor)| (*major, *minor))
+        .collect();
+    fixes.sort_unstable_by(|a, b| b.cmp(a));
+    fixes.dedup_by_key(|(major, _)| *major);
+    let fixed = fixes
+        .iter()
+        .take(3)
+        .map(|(major, minor)| format!("{major}.{minor}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(Affected {
+        cve: cve.to_string(),
+        product: product.to_string(),
+        spans,
+        default_affected: false,
+        fixed: Some(fixed),
+        fix_url: Some(RELEASE_NOTES_URL.into()),
+        scheme: VersionScheme::Generic,
+    })
+}
+
+/// Build major and minor of "16.0.14334.21048".
+fn office_build(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.strip_prefix("16.0.")?.split('.');
+    let build = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    parts.next().is_none().then_some(build)
+}
+
+/// Fixes of every CVE for the catalog products with `office_channels`: from
+/// the first release listing it, or for a CVE of `msrc` that no release
+/// lists, from the build MSRC names or else the first release on or after
+/// its publication.
+pub fn affected(catalog: &Catalog, releases: &[Release], msrc: &[OfficeCve]) -> Vec<Affected> {
     let products: Vec<(&str, &[String])> = catalog
         .products
         .iter()
@@ -177,35 +224,44 @@ pub fn affected(catalog: &Catalog, releases: &[Release]) -> Vec<Affected> {
         }
     }
     let mut affected = Vec::new();
-    for (cve, release) in first {
+    for (cve, release) in &first {
         for (product, channels) in &products {
-            let spans = spans(release, channels);
-            if spans.is_empty() {
-                continue;
-            }
-            let mut fixes: Vec<(u32, u32)> = release
-                .builds
-                .iter()
-                .filter(|(label, _, _)| listed(channels, label))
-                .map(|(_, major, minor)| (*major, *minor))
-                .collect();
-            fixes.sort_unstable_by(|a, b| b.cmp(a));
-            fixes.dedup_by_key(|(major, _)| *major);
-            let fixed = fixes
-                .iter()
-                .take(3)
-                .map(|(major, minor)| format!("{major}.{minor}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            affected.push(Affected {
-                cve: cve.to_string(),
-                product: product.to_string(),
-                spans,
-                default_affected: false,
-                fixed: Some(fixed),
-                fix_url: Some(RELEASE_NOTES_URL.into()),
-                scheme: VersionScheme::Generic,
-            });
+            affected.extend(entry(cve, product, release, channels));
+        }
+    }
+    for listed in msrc
+        .iter()
+        .filter(|listed| !first.contains_key(listed.cve.as_str()))
+    {
+        let Some((_, channels)) = products.iter().find(|(key, _)| *key == listed.product) else {
+            continue;
+        };
+        // One channel, one build: MSRC's own is the fix.
+        if let (Some((major, minor)), [channel]) =
+            (listed.fixed.as_deref().and_then(office_build), *channels)
+        {
+            let release = Release {
+                date: listed.published,
+                builds: vec![(channel.clone(), major, minor)],
+                cves: Vec::new(),
+            };
+            affected.extend(entry(&listed.cve, &listed.product, &release, channels));
+            continue;
+        }
+        // A release that names none of the product's builds (an edition out
+        // of support, or not yet out) cannot fix it.
+        let release = releases
+            .iter()
+            .filter(|release| release.date >= listed.published)
+            .filter(|release| {
+                release
+                    .builds
+                    .iter()
+                    .any(|(label, _, _)| self::listed(channels, label))
+            })
+            .min_by_key(|release| release.date);
+        if let Some(release) = release {
+            affected.extend(entry(&listed.cve, &listed.product, release, channels));
         }
     }
     affected
@@ -217,6 +273,7 @@ pub async fn update(
     client: &reqwest::Client,
     cache: &Path,
     catalog: &Catalog,
+    msrc: &[OfficeCve],
     offline: bool,
 ) -> Result<Vec<Affected>> {
     let path = cache.join("office-security-updates.html");
@@ -229,11 +286,21 @@ pub async fn update(
     if releases.is_empty() {
         anyhow::bail!("No releases in the Microsoft 365 Apps security release notes");
     }
-    let affected = affected(catalog, &releases);
+    let affected = affected(catalog, &releases, msrc);
+    let listed: std::collections::HashSet<&str> = releases
+        .iter()
+        .flat_map(|release| release.cves.iter().map(String::as_str))
+        .collect();
+    let added: std::collections::HashSet<&str> = affected
+        .iter()
+        .map(|entry| entry.cve.as_str())
+        .filter(|cve| !listed.contains(cve))
+        .collect();
     eprintln!(
-        "Microsoft 365 Apps: {} releases, {} CVEs",
+        "Microsoft 365 Apps: {} releases, {} entries, {} CVEs from MSRC that the notes omit",
         releases.len(),
-        affected.len()
+        affected.len(),
+        added.len()
     );
     Ok(affected)
 }
@@ -346,7 +413,7 @@ Office LTSC 2021 Volume Licensed: Version 2108 (Build 14334.20974)</p>
     fn a_cve_counts_from_its_first_release() {
         let catalog =
             Catalog::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog.toml")).unwrap();
-        let entries = affected(&catalog, &parse(PAGE));
+        let entries = affected(&catalog, &parse(PAGE), &[]);
         let cve = entries
             .iter()
             .find(|entry| entry.cve == "CVE-2026-97003")
@@ -355,8 +422,88 @@ Office LTSC 2021 Volume Licensed: Version 2108 (Build 14334.20974)</p>
         assert_eq!(cve.fixed.as_deref(), Some("20326.20200"));
         assert_eq!(cve.affects("16.0.20326.20100"), Some(true));
         assert_eq!(cve.affects("16.0.20430.20182"), Some(false));
-        // Microsoft 365 Apps on all three; the 2019 volume edition is not in
-        // these releases.
-        assert_eq!(entries.len(), 3);
+        // Microsoft 365 Apps on all three and LTSC 2021 on the one first
+        // listed in October; the other editions are not in these releases.
+        let products = |cve: &str| -> Vec<&str> {
+            entries
+                .iter()
+                .filter(|entry| entry.cve == cve)
+                .map(|entry| entry.product.as_str())
+                .collect()
+        };
+        assert_eq!(products("CVE-2026-90001"), ["microsoft-365-apps"]);
+        assert_eq!(
+            products("CVE-2026-97004"),
+            ["microsoft-365-apps", "microsoft-office-ltsc-2021"]
+        );
+        assert_eq!(entries.len(), 4);
+    }
+
+    #[test]
+    fn a_cve_the_notes_omit_counts_from_the_next_release() {
+        let catalog =
+            Catalog::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog.toml")).unwrap();
+        let listed = |cve: &str, product: &str, (month, day): (u32, u32)| OfficeCve {
+            cve: cve.into(),
+            product: product.into(),
+            published: NaiveDate::from_ymd_opt(2026, month, day).unwrap(),
+            fixed: None,
+        };
+        let msrc = [
+            // Published between two Patch Tuesdays.
+            listed("CVE-2026-50001", "microsoft-365-apps", (9, 24)),
+            listed("CVE-2026-50001", "microsoft-office-ltsc-2021", (9, 24)),
+            // Published on a Patch Tuesday the notes forgot it on.
+            listed("CVE-2026-50002", "microsoft-365-apps", (9, 8)),
+            // No release yet: left out until the notes list one.
+            listed("CVE-2026-50003", "microsoft-365-apps", (10, 20)),
+            // The notes list it: they decide.
+            listed("CVE-2026-97003", "microsoft-365-apps", (10, 13)),
+            // No release names a build of this edition.
+            listed("CVE-2026-50001", "microsoft-office-2019-volume", (9, 24)),
+            // MSRC names the build of an edition with one channel, before
+            // any release in the notes; for several channels it cannot.
+            OfficeCve {
+                fixed: Some("16.0.17932.21140".into()),
+                ..listed("CVE-2026-50004", "microsoft-office-ltsc-2024", (10, 20))
+            },
+            OfficeCve {
+                fixed: Some("16.0.20430.20300".into()),
+                ..listed("CVE-2026-50004", "microsoft-365-apps", (10, 20))
+            },
+        ];
+        let entries = affected(&catalog, &parse(PAGE), &msrc);
+        let find = |cve: &str, product: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.cve == cve && entry.product == product)
+        };
+        let between = find("CVE-2026-50001", "microsoft-365-apps").unwrap();
+        assert_eq!(between.affects("16.0.20326.20200"), Some(true));
+        assert_eq!(between.affects("16.0.20430.20182"), Some(false));
+        let ltsc = find("CVE-2026-50001", "microsoft-office-ltsc-2021").unwrap();
+        assert_eq!(ltsc.affects("16.0.14334.20906"), Some(true));
+        assert_eq!(ltsc.affects("16.0.14334.20974"), Some(false));
+        let same_day = find("CVE-2026-50002", "microsoft-365-apps").unwrap();
+        assert_eq!(same_day.affects("16.0.20326.20100"), Some(true));
+        assert_eq!(same_day.affects("16.0.20326.20200"), Some(false));
+        assert!(find("CVE-2026-50003", "microsoft-365-apps").is_none());
+        assert!(find("CVE-2026-50001", "microsoft-office-2019-volume").is_none());
+        assert_eq!(
+            find("CVE-2026-97003", "microsoft-365-apps")
+                .unwrap()
+                .fixed
+                .as_deref(),
+            Some("20326.20200")
+        );
+        let named = find("CVE-2026-50004", "microsoft-office-ltsc-2024").unwrap();
+        assert_eq!(named.affects("16.0.17932.21056"), Some(true));
+        assert_eq!(named.affects("16.0.17932.21140"), Some(false));
+        assert_eq!(named.fixed.as_deref(), Some("17932.21140"));
+        assert!(find("CVE-2026-50004", "microsoft-365-apps").is_none());
+        assert_eq!(entries.len(), 4 + 4);
+        assert_eq!(office_build("16.0.14334.21048"), Some((14334, 21048)));
+        assert_eq!(office_build("16.115.26110837"), None);
+        assert_eq!(office_build("https://aka.ms/OfficeSecurityReleases"), None);
     }
 }

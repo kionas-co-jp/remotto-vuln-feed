@@ -159,8 +159,25 @@ fn unescape(value: &str) -> String {
     out
 }
 
+/// Whether a span names no version at all. NVD writes a product without a
+/// version or range when it knows none: mostly old CVEs fixed long ago,
+/// which would otherwise affect every version ever installed.
+pub fn unbounded(span: &Span) -> bool {
+    span.start.is_none() && span.end.is_none()
+}
+
+/// "v1.2.3" as endpoints report it: "1.2.3". A leading letter would sort
+/// below every version.
+pub fn bare(version: &str) -> String {
+    match version.strip_prefix(['v', 'V']) {
+        Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => rest.to_string(),
+        _ => version.to_string(),
+    }
+}
+
 /// The affected span of one vulnerable CPE match, or None when it names no
-/// comparable version ("-" means "not applicable").
+/// comparable version ("-" means "not applicable", "*" without a range
+/// "unknown").
 fn span(fields: &[String], entry: &CpeMatch) -> Option<Span> {
     let version = fields.get(5).map(String::as_str).unwrap_or("*");
     let update = fields.get(6).map(String::as_str).unwrap_or("*");
@@ -168,7 +185,7 @@ fn span(fields: &[String], entry: &CpeMatch) -> Option<Span> {
         return None;
     }
     if version != "*" {
-        let mut exact = unescape(version);
+        let mut exact = bare(&unescape(version));
         if !matches!(update, "*" | "-") {
             exact = format!("{exact}-{}", unescape(update));
         }
@@ -184,22 +201,23 @@ fn span(fields: &[String], entry: &CpeMatch) -> Option<Span> {
         &entry.version_start_including,
         &entry.version_start_excluding,
     ) {
-        (Some(start), _) => (Some(start.clone()), true),
-        (None, Some(start)) => (Some(start.clone()), false),
+        (Some(start), _) => (Some(bare(start)), true),
+        (None, Some(start)) => (Some(bare(start)), false),
         (None, None) => (None, true),
     };
     let (end, end_inclusive) = match (&entry.version_end_including, &entry.version_end_excluding) {
-        (Some(end), _) => (Some(end.clone()), true),
-        (None, Some(end)) => (Some(end.clone()), false),
+        (Some(end), _) => (Some(bare(end)), true),
+        (None, Some(end)) => (Some(bare(end)), false),
         (None, None) => (None, false),
     };
-    Some(Span {
+    let span = Span {
         affected: true,
         start,
         start_inclusive,
         end,
         end_inclusive,
-    })
+    };
+    (!unbounded(&span)).then_some(span)
 }
 
 fn parse_cve(cve: &Cve) -> NvdRecord {
@@ -318,19 +336,24 @@ pub async fn update(
         feeds.extend((FIRST_YEAR..=now.year()).map(|year| year.to_string()));
     }
     feeds.push("modified".into());
+    let mut current = true;
     for name in feeds {
         let url = format!("{FEED_URL}/nvdcve-2.0-{name}.json.gz");
-        let bytes = crate::sources::cached(
+        let (bytes, fresh) = crate::sources::cached_checked(
             client,
             &url,
             &directory.join(format!("{name}.json.gz")),
             offline,
         )
         .await?;
+        current &= fresh;
         let applied = apply(index, &bytes).with_context(|| format!("NVD feed {name}"))?;
         eprintln!("NVD {name}: {applied} records");
     }
-    if !offline {
+    // A feed that could not be downloaded leaves the time alone: the next
+    // run applies it again, and rereads everything once the gap is longer
+    // than the modified feed covers.
+    if current {
         index.updated_at = Some(now);
     }
     Ok(())
@@ -374,7 +397,9 @@ mod tests {
                     {"vulnerable": true, "criteria": "cpe:2.3:a:notepad-plus-plus:notepad\\+\\+:8.6:rc1:*:*:*:*:*:*"},
                     {"vulnerable": true, "criteria": "cpe:2.3:a:acme:widget:*:*:*:*:*:wordpress:*:*",
                      "versionEndExcluding": "1.0"},
-                    {"vulnerable": true, "criteria": "cpe:2.3:a:acme:tool:-:*:*:*:*:*:*:*"}
+                    {"vulnerable": true, "criteria": "cpe:2.3:a:acme:tool:-:*:*:*:*:*:*:*"},
+                    // No version and no range: unknown, not "every version".
+                    {"vulnerable": true, "criteria": "cpe:2.3:a:acme:editor:*:*:*:*:*:*:*:*"}
                 ]))]},
                 // Chrome running on Android only.
                 {"operator": "AND", "nodes": [

@@ -63,6 +63,13 @@ fn clean(value: &str) -> Option<String> {
     let value = value.trim().trim_start_matches(['<', '>', '=', ' ']).trim();
     // ZDI writes "24.08 (x64)".
     let value = value.split(" (").next().unwrap_or("").trim();
+    // "v8.4.4" and Mozilla's "ESR68.6": endpoints report the bare number, and
+    // a leading word would sort below every version.
+    let value = ["v", "V", "ESR", "esr"]
+        .iter()
+        .find_map(|prefix| value.strip_prefix(prefix))
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(value);
     let lower = value.to_ascii_lowercase();
     let placeholder =
         ["0", "*", "-", "n/a", "na", "unspecified", "unknown", "all"].contains(&lower.as_str());
@@ -139,17 +146,23 @@ fn span(entry: &Value) -> Option<Span> {
     })
 }
 
-fn major(version: &str) -> Option<u64> {
-    version
+/// The release line of a version: its first number and the one after it
+/// ((15, Some(3)) for "15.3").
+fn line(version: &str) -> Option<(u64, Option<u64>)> {
+    let mut numbers = version
         .split(|c: char| !c.is_ascii_digit())
-        .find(|part| !part.is_empty())?
-        .parse()
-        .ok()
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<u64>().ok());
+    Some((numbers.next()??, numbers.next().flatten()))
 }
 
-/// Apple lists one "below X" range per release line ("< 13.7.5", "< 14.7.5",
-/// "< 15.3"); without lower bounds a patched 14.7.5 would fall below 15.3.
-fn branch_ranges(spans: &mut [Span]) {
+/// Vendors list one "below X" range per release line (Apple's "< 13.7.5",
+/// "< 14.7.5", "< 15.3"); without lower bounds a patched 14.7.5 would fall
+/// below 15.3. Each range above the lowest starts right after the line of
+/// the range before it, so a line the record skips ("< 15.8", "< 27") stays
+/// affected. Lines are major versions, or minor versions where the ranges
+/// share a major ("< 10.14.6", "< 10.15.2").
+pub(crate) fn branch_ranges(spans: &mut [Span]) {
     let open: Vec<usize> = (0..spans.len()).filter(|&i| spans[i].affected).collect();
     if open.len() < 2
         || open
@@ -165,12 +178,18 @@ fn branch_ranges(spans: &mut [Span]) {
             spans[b].end.as_deref().unwrap(),
         )
     });
-    let mut previous = None;
+    let mut previous: Option<(u64, Option<u64>)> = None;
     for index in ordered {
-        let current = spans[index].end.as_deref().and_then(major);
-        if let (Some(previous), Some(current)) = (previous, current) {
-            if current > previous {
-                spans[index].start = Some(current.to_string());
+        let current = spans[index].end.as_deref().and_then(line);
+        if let (Some((major, minor)), Some((current_major, current_minor))) = (previous, current) {
+            if current_major > major {
+                spans[index].start = Some((major + 1).to_string());
+            } else if current_major == major {
+                if let (Some(minor), Some(current_minor)) = (minor, current_minor) {
+                    if current_minor > minor {
+                        spans[index].start = Some(format!("{major}.{}", minor + 1));
+                    }
+                }
             }
         }
         previous = current.or(previous);
@@ -240,7 +259,7 @@ fn entry_spans(
     entry: &Value,
     transform: &dyn Fn(&str) -> Option<String>,
 ) -> Option<(Vec<Span>, bool)> {
-    let mut spans: Vec<Span> = entry
+    let spans: Vec<Span> = entry
         .get("versions")
         .and_then(Value::as_array)
         .into_iter()
@@ -261,7 +280,6 @@ fn entry_spans(
     if spans.is_empty() {
         return None;
     }
-    branch_ranges(&mut spans);
     // Some CNAs set defaultStatus "affected" next to explicit upper bounds;
     // honour it only for records that list nothing but fixed releases.
     let any_affected = spans.iter().any(|span| span.affected);
@@ -302,17 +320,27 @@ fn windows_release(vendor: &str, product: &str, version: &str) -> Option<(bool, 
     if !(server || lower.starts_with("windows 10") || lower.starts_with("windows 11")) {
         return None;
     }
-    let build = version
+    let build: u32 = version
         .trim()
         .strip_prefix("10.0.")?
         .split('.')
         .next()?
         .parse()
         .ok()?;
+    // "10.0.0" names no release; Windows 10 began with build 10240.
+    if build < 10240 {
+        return None;
+    }
     let name = product
         .trim()
         .replace(" (Server Core installation)", "")
         .replace(" version ", " Version ");
+    // Microsoft's records of 2022 and 2023 give "Windows 10 Version 21H2"
+    // builds of 19043, which is 21H1 (21H2 is 19044).
+    let name = match (server, build) {
+        (false, 19043) => "Windows 10 Version 21H1".to_string(),
+        _ => name,
+    };
     Some((server, build, name))
 }
 
@@ -469,6 +497,10 @@ fn parse_record(document: &Value, catalog: &Catalog, require_affected: bool) -> 
         return None;
     }
     let id = text(metadata, "cveId").to_string();
+    let published_year = {
+        use chrono::Datelike;
+        timestamp(text(metadata, "datePublished")).map(|date| date.year())
+    };
     let containers = document.get("containers")?;
     let cna = containers.get("cna")?;
     let adps: Vec<&Value> = containers
@@ -502,12 +534,17 @@ fn parse_record(document: &Value, catalog: &Catalog, require_affected: bool) -> 
                 .map(String::from)
                 .collect();
             let selected = catalog.select(vendor, product, &cpes);
-            for selected in &selected {
+            for (selected, fixed_only) in &selected {
                 let spans = match selected.versions {
-                    Listing::Ranges => entry_spans(entry, &|v| Some(v.to_string())),
+                    Listing::Ranges => entry_spans(entry, &|v| selected.bound(v, published_year)),
                     Listing::LatestPerLine => latest_per_line(entry).map(|spans| (spans, false)),
                 };
                 if let Some((spans, default_affected)) = spans {
+                    // The product reads this name only where it lists the
+                    // fixed releases of every line (`Selector::fixed_only`).
+                    if *fixed_only && spans.iter().any(|span| span.affected) {
+                        continue;
+                    }
                     found.push((selected.key.clone(), spans, default_affected));
                 }
             }
@@ -523,8 +560,8 @@ fn parse_record(document: &Value, catalog: &Catalog, require_affected: bool) -> 
                 named.sort();
                 named.dedup();
                 for vendor_product in named {
-                    if let Some((spans, default_affected)) =
-                        entry_spans(entry, &|v| Some(v.to_string()))
+                    let years = catalog.years(&vendor_product);
+                    if let Some((spans, default_affected)) = entry_spans(entry, &|v| years.bound(v))
                     {
                         found.push((
                             crate::translate::product_key(&vendor_product),
@@ -572,6 +609,12 @@ fn parse_record(document: &Value, catalog: &Catalog, require_affected: bool) -> 
             }
             merge(&mut affected, &id, &product, spans, default_affected);
         }
+    }
+    // Release lines are told apart once every entry of a product is merged:
+    // Apple and Mozilla have listed each line as an entry of its own.
+    for entry in &mut affected {
+        branch_ranges(&mut entry.spans);
+        entry.fixed = fixed_text(&entry.spans);
     }
     if require_affected && affected.is_empty() {
         return None;
@@ -963,6 +1006,241 @@ mod tests {
     }
 
     #[test]
+    fn release_lines_listed_as_separate_entries_get_lower_bounds() {
+        let below = |product: &str, bounds: &[&str]| -> Value {
+            bounds
+                .iter()
+                .map(|bound| {
+                    serde_json::json!({"vendor": "Apple", "product": product, "versions": [
+                        {"version": "unspecified", "status": "affected", "lessThan": bound, "versionType": "custom"}]})
+                })
+                .collect()
+        };
+        let entry = |bounds: &[&str]| {
+            // Published when macOS 27 was out (`released` in the catalog).
+            let mut record = document(below("macOS", bounds));
+            record["cveMetadata"]["datePublished"] = "2026-09-15T17:00:00.000Z".into();
+            parse(&record, &catalog()).unwrap().affected.remove(0)
+        };
+        // Apple's records of 2017 to 2023: one entry per line.
+        let lines = entry(&["13.6.1", "12.7.1", "14.1"]);
+        assert_eq!(lines.affects("12.7.1"), Some(false), "{:?}", lines.spans);
+        assert_eq!(lines.affects("13.6"), Some(true));
+        assert_eq!(lines.affects("13.6.1"), Some(false));
+        assert_eq!(lines.affects("14.0"), Some(true));
+        assert_eq!(lines.affects("11.7.10"), Some(true));
+        assert_eq!(lines.fixed.as_deref(), Some("14.1, 13.6.1, 12.7.1"));
+        // A line the record skips stays affected: it has no fix.
+        let skipped = entry(&["15.8", "27"]);
+        assert_eq!(skipped.affects("15.8"), Some(false), "{:?}", skipped.spans);
+        assert_eq!(skipped.affects("15.7.4"), Some(true));
+        assert_eq!(skipped.affects("26.7.3"), Some(true));
+        assert_eq!(skipped.affects("27.0"), Some(false));
+        // Lines within one major version.
+        let minor = entry(&["10.15.2", "10.14.6", "10.13.6"]);
+        assert_eq!(minor.affects("10.14.6"), Some(false), "{:?}", minor.spans);
+        assert_eq!(minor.affects("10.14.5"), Some(true));
+        assert_eq!(minor.affects("10.15.1"), Some(true));
+        assert_eq!(minor.affects("10.12.6"), Some(true));
+        // Builds of one line are not lines of their own.
+        let builds = entry(&["14.7.1", "14.7.2"]);
+        assert_eq!(builds.affects("14.7.1"), Some(true), "{:?}", builds.spans);
+    }
+
+    #[test]
+    fn mozilla_esr_lines_are_read_from_the_firefox_entry() {
+        let catalog = catalog();
+        let entry = |parsed: &Parsed, product: &str| {
+            parsed
+                .affected
+                .iter()
+                .find(|a| a.product == product)
+                .cloned()
+        };
+        // Since 2025: "Firefox" lists the first fixed version of each line.
+        let current = parse(
+            &document(serde_json::json!([{"vendor": "Mozilla", "product": "Firefox", "versions": [
+                {"status": "unaffected", "version": "140.6", "lessThanOrEqual": "140.*", "versionType": "rpm"},
+                {"status": "unaffected", "version": "146", "lessThanOrEqual": "*", "versionType": "rpm"}]}])),
+            &catalog,
+        )
+        .unwrap();
+        let esr = entry(&current, "mozilla-firefox-esr").unwrap();
+        assert_eq!(esr.affects("140.5.0"), Some(true));
+        assert_eq!(esr.affects("140.6.0"), Some(false));
+        assert_eq!(esr.affects("128.14.0"), Some(true));
+        assert_eq!(
+            entry(&current, "mozilla-firefox"),
+            Some(Affected {
+                product: "mozilla-firefox".into(),
+                ..esr.clone()
+            })
+        );
+        // Until 2024: "Firefox" says nothing about ESR, which has an entry
+        // of its own, with one "below" range per line.
+        let earlier = parse(
+            &document(serde_json::json!([
+                {"vendor": "Mozilla", "product": "Firefox", "versions": [
+                    {"version": "unspecified", "status": "affected", "lessThan": "131", "versionType": "custom"}]},
+                {"vendor": "Mozilla", "product": "Firefox ESR", "versions": [
+                    {"version": "unspecified", "status": "affected", "lessThan": "128.3", "versionType": "custom"}]},
+                {"vendor": "Mozilla", "product": "Firefox ESR", "versions": [
+                    {"version": "unspecified", "status": "affected", "lessThan": "115.16", "versionType": "custom"}]},
+                {"vendor": "Mozilla", "product": "Thunderbird", "versions": [
+                    {"version": "unspecified", "status": "affected", "lessThan": "128.3", "versionType": "custom"}]},
+                {"vendor": "Mozilla", "product": "Thunderbird", "versions": [
+                    {"version": "unspecified", "status": "affected", "lessThan": "131", "versionType": "custom"}]}
+            ])),
+            &catalog,
+        )
+        .unwrap();
+        let esr = entry(&earlier, "mozilla-firefox-esr").unwrap();
+        assert_eq!(esr.affects("115.16.0"), Some(false), "{:?}", esr.spans);
+        assert_eq!(esr.affects("115.15.0"), Some(true));
+        assert_eq!(esr.affects("128.2.0"), Some(true));
+        assert_eq!(esr.affects("128.3.0"), Some(false));
+        let firefox = entry(&earlier, "mozilla-firefox").unwrap();
+        assert_eq!(firefox.affects("130.0.1"), Some(true));
+        assert_eq!(firefox.affects("131.0"), Some(false));
+        let thunderbird = entry(&earlier, "mozilla-thunderbird").unwrap();
+        assert_eq!(
+            thunderbird.affects("128.3.0"),
+            Some(false),
+            "{:?}",
+            thunderbird.spans
+        );
+        assert_eq!(thunderbird.affects("130.0"), Some(true));
+        assert_eq!(thunderbird.affects("128.2.3"), Some(true));
+        // A release-only "Firefox" entry of that time is none of ESR's.
+        let regular = parse(
+            &document(serde_json::json!([{"vendor": "Mozilla", "product": "Firefox", "versions": [
+                {"version": "unspecified", "status": "affected", "lessThan": "131", "versionType": "custom"}]}])),
+            &catalog,
+        )
+        .unwrap();
+        assert!(entry(&regular, "mozilla-firefox-esr").is_none());
+        // "ESR68.6" is 68.6.
+        let named = parse(
+            &document(serde_json::json!([{"vendor": "Mozilla", "product": "Firefox", "versions": [
+                {"version": "unspecified", "status": "affected", "lessThan": "74", "versionType": "custom"},
+                {"version": "unspecified", "status": "affected", "lessThan": "ESR68.6", "versionType": "custom"}]}])),
+            &catalog,
+        )
+        .unwrap();
+        let firefox = entry(&named, "mozilla-firefox").unwrap();
+        assert_eq!(firefox.affects("73.0.1"), Some(true), "{:?}", firefox.spans);
+        assert_eq!(firefox.affects("68.5.0"), Some(true));
+        assert_eq!(firefox.affects("68.6.0"), Some(false));
+    }
+
+    #[test]
+    fn a_leading_v_is_not_part_of_the_version() {
+        // CVE-2022-32168 writes "v8.4.4"; a word would sort below 8.4.3.
+        let parsed = parse(
+            &document(serde_json::json!([{"vendor": "Notepad++", "product": "Notepad++", "versions": [
+                {"version": "0", "status": "affected", "lessThanOrEqual": "v8.4.4", "versionType": "custom"}]}])),
+            &catalog(),
+        )
+        .unwrap();
+        let entry = &parsed.affected[0];
+        assert_eq!(entry.affects("8.4.3"), Some(true), "{:?}", entry.spans);
+        assert_eq!(entry.affects("8.4.4"), Some(true));
+        assert_eq!(entry.affects("8.4.5"), Some(false));
+        assert_eq!(clean("V2.0").as_deref(), Some("2.0"));
+        // Words that are part of the version stay.
+        assert_eq!(clean("vista2").as_deref(), Some("vista2"));
+        assert_eq!(clean("r1234").as_deref(), Some("r1234"));
+    }
+
+    #[test]
+    fn apple_security_updates_are_not_macos_versions() {
+        // CVE-2021-30657: fixed in 11.3 and, for older releases, in
+        // "Security Update 2021-002", which the record lists as "2021".
+        let parsed = parse(
+            &document(serde_json::json!([
+                {"vendor": "Apple", "product": "macOS", "versions": [
+                    {"version": "unspecified", "status": "affected", "lessThan": "11.3", "versionType": "custom"}]},
+                {"vendor": "Apple", "product": "macOS", "versions": [
+                    {"version": "unspecified", "status": "affected", "lessThan": "2021", "versionType": "custom"}]}
+            ])),
+            &catalog(),
+        )
+        .unwrap();
+        let entry = &parsed.affected[0];
+        assert_eq!(entry.spans.len(), 1, "{:?}", entry.spans);
+        assert_eq!(entry.affects("11.2.3"), Some(true));
+        assert_eq!(entry.affects("11.3"), Some(false));
+        assert_eq!(entry.affects("15.7.2"), Some(false));
+        assert_eq!(entry.fixed.as_deref(), Some("11.3"));
+        // A record that names nothing but a security update says nothing
+        // about macOS versions.
+        assert!(parse(
+            &document(serde_json::json!([{"vendor": "Apple", "product": "macOS", "versions": [
+                {"version": "unspecified", "status": "affected", "lessThan": "2021-005", "versionType": "custom"}]}])),
+            &catalog(),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn versions_of_later_release_lines_are_not_macos_versions() {
+        // CVE-2021-30881: iOS 15.1 and watchOS 8.1 listed under macOS, three
+        // years before macOS 15.
+        let mut record = document(serde_json::json!([
+            {"vendor": "Apple", "product": "macOS", "versions": [
+                {"version": "unspecified", "status": "affected", "lessThan": "12.0", "versionType": "custom"}]},
+            {"vendor": "Apple", "product": "macOS", "versions": [
+                {"version": "unspecified", "status": "affected", "lessThan": "11.6", "versionType": "custom"}]},
+            {"vendor": "Apple", "product": "macOS", "versions": [
+                {"version": "unspecified", "status": "affected", "lessThan": "8.1", "versionType": "custom"}]},
+            {"vendor": "Apple", "product": "macOS", "versions": [
+                {"version": "unspecified", "status": "affected", "lessThan": "15.1", "versionType": "custom"}]}
+        ]));
+        record["cveMetadata"]["datePublished"] = "2021-10-28T18:15:00.000Z".into();
+        let parsed = parse(&record, &catalog()).unwrap();
+        let entry = &parsed.affected[0];
+        for (version, expected) in [
+            ("10.15.7", true),
+            ("11.5.2", true),
+            ("11.6", false),
+            ("12.0", false),
+            ("13.7.8", false),
+            ("14.8", false),
+            ("15.0.1", false),
+        ] {
+            assert_eq!(entry.affects(version), Some(expected), "{version}");
+        }
+        assert_eq!(entry.fixed.as_deref(), Some("12.0, 11.6, 8.1"));
+        // The same bound in a record from when macOS 15 was out is a fix.
+        record["cveMetadata"]["datePublished"] = "2024-10-28T18:15:00.000Z".into();
+        let parsed = parse(&record, &catalog()).unwrap();
+        assert_eq!(parsed.affected[0].affects("15.0.1"), Some(true));
+        assert_eq!(parsed.affected[0].affects("15.1"), Some(false));
+    }
+
+    #[test]
+    fn adobe_four_digit_years_compare_with_installed_versions() {
+        // CVE-2019-16470 and CVE-2020-24426 (continuous and classic tracks).
+        for (bound, affected, fixed) in [
+            ("2019.021.20056", "19.021.20056", "19.021.20058"),
+            ("2020.012.20048", "20.012.20048", "20.013.20064"),
+            ("2017.011.30175", "17.011.30175", "17.011.30180"),
+        ] {
+            let parsed = parse(
+                &document(serde_json::json!([{"vendor": "Adobe", "product": "Acrobat Reader",
+                    "defaultStatus": "affected", "versions": [
+                    {"lessThanOrEqual": bound, "status": "affected", "version": "0", "versionType": "semver"}]}])),
+                &catalog(),
+            )
+            .unwrap();
+            let entry = &parsed.affected[0];
+            assert_eq!(entry.affects(affected), Some(true), "{bound}");
+            assert_eq!(entry.affects(fixed), Some(false), "{bound}");
+            assert_eq!(entry.affects("26.003.20112"), Some(false), "{bound}");
+        }
+    }
+
+    #[test]
     fn microsoft_windows_records_become_release_products() {
         let parsed = parse(
             &document(serde_json::json!([
@@ -988,6 +1266,29 @@ mod tests {
         assert_eq!(client.affects("26100.6584"), Some(true));
         assert_eq!(client.affects("26100.6899"), Some(false));
         assert_eq!(client.fixed.as_deref(), Some("26100.6899"));
+
+        // CVE-2024-6768 names "10.0.0": no release. Build 19043 is 21H1,
+        // whatever Microsoft's records of 2022 and 2023 call it.
+        let odd = |product: &str, version: Value| {
+            parse(
+                &document(
+                    serde_json::json!([{"vendor": "Microsoft", "product": product, "versions": [version]}]),
+                ),
+                &catalog(),
+            )
+        };
+        assert!(odd(
+            "Windows 10",
+            serde_json::json!({"version": "10.0.0", "status": "affected"})
+        )
+        .is_none());
+        let mislabeled = odd(
+            "Windows 10 Version 21H2",
+            serde_json::json!({"version": "10.0.19043.0", "lessThan": "10.0.19043.1466", "versionType": "custom", "status": "affected"}),
+        )
+        .unwrap();
+        assert_eq!(mislabeled.windows[0].key, "windows-client-19043");
+        assert_eq!(mislabeled.windows[0].name, "Windows 10 Version 21H1");
     }
 
     #[test]

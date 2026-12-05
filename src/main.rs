@@ -12,6 +12,7 @@ mod feed;
 
 mod catalog;
 mod cvelist;
+mod esr;
 mod nvd;
 mod office;
 mod osv;
@@ -34,6 +35,10 @@ use std::{
 };
 
 const EMBEDDED_PUBLIC_KEY: &str = include_str!("../vuln_feed_public_key.pem");
+/// Bump when records are read differently: the saved indexes hold what an
+/// earlier build parsed, and are rebuilt from scratch like after a catalog
+/// change.
+const PARSER_REVISION: u32 = 2;
 const KEY_BITS: usize = 3072;
 
 #[derive(Parser)]
@@ -409,19 +414,111 @@ fn add_nvd(
                     key
                 }
             };
+            // Indexes kept from earlier runs still hold spans without a
+            // version and versions with a leading "v"; the product reads the
+            // others in its own notation.
+            let years = catalog.years(vendor_product);
+            let spans: Vec<feed::Span> = spans
+                .iter()
+                .filter(|span| !nvd::unbounded(span))
+                .filter_map(|span| {
+                    let bound = |version: &Option<String>| match version {
+                        Some(version) => years.bound(&nvd::bare(version)).map(Some),
+                        None => Some(None),
+                    };
+                    Some(feed::Span {
+                        start: bound(&span.start)?,
+                        end: bound(&span.end)?,
+                        ..span.clone()
+                    })
+                })
+                .collect();
+            if spans.is_empty() {
+                continue;
+            }
             affected
                 .entry((cve.clone(), product.clone()))
                 .or_insert_with(|| Affected {
                     cve: cve.clone(),
                     product,
-                    fixed: cvelist::fixed_text(spans),
-                    spans: spans.clone(),
+                    fixed: cvelist::fixed_text(&spans),
+                    spans,
                     default_affected: false,
                     fix_url: None,
                     scheme: feed::VersionScheme::Generic,
                 });
         }
     }
+}
+
+/// CVEs published within this many days tell a product's newest release.
+const NEWEST_RELEASE_DAYS: i64 = 365;
+/// A CVE older than this that still affects the newest release of a curated
+/// product is a reading error, not a finding.
+const STALE_DAYS: i64 = 730;
+
+/// Removes entries of curated products whose CVE was published years ago
+/// and that still affect the product's newest release: the release that
+/// fixes this year's vulnerabilities also has those fixes. Such entries come
+/// from versions written in a notation the product does not use (a year,
+/// another product's numbers) or from ranges nobody closed, and would stay
+/// on every endpoint whatever it installs. Returns what was removed, per
+/// product. Products without a recent CVE are left alone.
+fn drop_stale(
+    affected: &mut Entries,
+    published: &dyn Fn(&str) -> Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> BTreeMap<String, Vec<String>> {
+    let recent = now - chrono::Duration::days(NEWEST_RELEASE_DAYS);
+    let stale = now - chrono::Duration::days(STALE_DAYS);
+    let dates: HashMap<&str, DateTime<Utc>> = affected
+        .keys()
+        .map(|(cve, _)| cve.as_str())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .filter_map(|cve| Some((cve, published(cve)?)))
+        .collect();
+    // The highest version this year's CVEs name: a fix or a last affected one.
+    let mut newest: HashMap<&str, &str> = HashMap::new();
+    for ((cve, product), entry) in affected.iter() {
+        if is_inferred(entry)
+            || entry.scheme != feed::VersionScheme::Generic
+            || dates.get(cve.as_str()).is_none_or(|date| *date < recent)
+        {
+            continue;
+        }
+        for version in entry.spans.iter().filter_map(|span| {
+            if span.affected {
+                span.end.as_deref()
+            } else {
+                span.start.as_deref()
+            }
+        }) {
+            if version.contains('*') {
+                continue;
+            }
+            let known = newest.entry(product.as_str()).or_insert(version);
+            if feed::compare_versions(version, known) == std::cmp::Ordering::Greater {
+                *known = version;
+            }
+        }
+    }
+    let removed: Vec<(String, String)> = affected
+        .iter()
+        .filter(|((cve, product), entry)| {
+            dates.get(cve.as_str()).is_some_and(|date| *date < stale)
+                && newest
+                    .get(product.as_str())
+                    .is_some_and(|version| entry.affects(version) == Some(true))
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    let mut by_product: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for key in removed {
+        affected.remove(&key);
+        by_product.entry(key.1).or_default().push(key.0);
+    }
+    by_product
 }
 
 /// A Linux release is published while its distribution still issues
@@ -687,8 +784,10 @@ async fn gather(args: &BuildArgs, catalog: &catalog::Catalog, full: bool) -> Res
     let epss = sources::epss(&client, &cache, args.offline).await?;
     let mut microsoft = Vec::new();
     if args.msrc {
-        microsoft = sources::msrc(&client, &cache, args.msrc_months, catalog, args.offline).await?;
-        microsoft.extend(office::update(&client, &cache, catalog, args.offline).await?);
+        let msrc = sources::msrc(&client, &cache, args.msrc_months, catalog, args.offline).await?;
+        microsoft = msrc.affected;
+        microsoft
+            .extend(office::update(&client, &cache, catalog, &msrc.office, args.offline).await?);
     }
 
     let nvd_path = args.state.join("nvd-index.json.gz");
@@ -785,6 +884,7 @@ fn assemble(
     catalog: &catalog::Catalog,
     gathered: &Gathered,
     with_linux: bool,
+    now: DateTime<Utc>,
 ) -> BTreeMap<String, BTreeMap<String, Record>> {
     let sources = CveSources {
         index: &gathered.index,
@@ -798,6 +898,26 @@ fn assemble(
     let (mut main, windows) = curated_affected(&gathered.index, &gathered.microsoft);
     add_inferred_cna(&mut main, &gathered.index, &inferred_keys);
     add_nvd(&mut main, catalog, &gathered.nvd, &inferred_keys);
+    let published = |cve: &str| {
+        let parsed = gathered.index.records.get(cve);
+        parsed.or_else(|| gathered.extra.get(cve))?.record.published
+    };
+    let esr: HashSet<&str> = catalog
+        .products
+        .iter()
+        .filter(|entry| entry.esr_lines)
+        .map(|entry| entry.key.as_str())
+        .collect();
+    let relieved = esr::apply(main.values_mut(), &esr, &published);
+    eprintln!("Extended support lines: {relieved} entries name no fix for a supported line");
+    for (product, cves) in drop_stale(&mut main, &published, now) {
+        eprintln!(
+            "warning: {product}: dropped {} old CVEs that affect its newest release: {}{}",
+            cves.len(),
+            cves.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+            if cves.len() > 5 { ", ..." } else { "" }
+        );
+    }
     let listed = catalog
         .products
         .iter()
@@ -909,7 +1029,9 @@ async fn build(args: BuildArgs) -> Result<()> {
     let catalog_bytes = std::fs::read(&args.catalog)
         .with_context(|| format!("Cannot read {}", args.catalog.display()))?;
     let catalog = catalog::Catalog::load(&args.catalog)?;
-    let catalog_sha256 = feed::sha256_hex(&catalog_bytes);
+    let mut parsed_with = catalog_bytes;
+    parsed_with.extend_from_slice(format!("\nparser revision {PARSER_REVISION}\n").as_bytes());
+    let catalog_sha256 = feed::sha256_hex(&parsed_with);
     std::fs::create_dir_all(&args.state)?;
     // The workflow publishes a release only when this run writes release.env.
     for marker in ["release.env", "keep-tags.txt"] {
@@ -923,7 +1045,7 @@ async fn build(args: BuildArgs) -> Result<()> {
     let full = state.catalog_sha256.as_deref() != Some(catalog_sha256.as_str());
 
     let gathered = gather(&args, &catalog, full).await?;
-    let channels = assemble(&catalog, &gathered, !args.no_linux);
+    let channels = assemble(&catalog, &gathered, !args.no_linux, Utc::now());
     if !args.no_linux {
         // A release no longer published leaves the latest release: servers
         // then find no manifest for it and report the release as uncovered.
@@ -1244,6 +1366,138 @@ mod tests {
         assert_eq!(header.channel, "main");
         assert_eq!(feed::decode_ops(body).count(), 1);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn entry(
+        cve: &str,
+        product: &str,
+        spans: serde_json::Value,
+        default_affected: bool,
+    ) -> Affected {
+        Affected {
+            cve: cve.into(),
+            product: product.into(),
+            spans: serde_json::from_value(spans).unwrap(),
+            default_affected,
+            fixed: None,
+            fix_url: None,
+            scheme: feed::VersionScheme::Generic,
+        }
+    }
+
+    #[test]
+    fn old_cves_do_not_stay_on_the_newest_release_of_a_curated_product() {
+        let day = |date: &str| {
+            DateTime::parse_from_rfc3339(&format!("{date}T00:00:00Z"))
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let now = day("2026-12-01");
+        let dates: HashMap<&str, DateTime<Utc>> = [
+            ("CVE-2026-1", day("2026-10-01")),
+            ("CVE-2026-2", day("2026-11-01")),
+            ("CVE-2021-1", day("2021-05-01")),
+            ("CVE-2021-2", day("2021-05-01")),
+            ("CVE-2021-3", day("2021-05-01")),
+            ("CVE-2021-4", day("2021-05-01")),
+            ("CVE-2025-1", day("2025-06-01")),
+            ("CVE-2012-1", day("2012-09-15")),
+        ]
+        .into();
+        let below = |end: &str| serde_json::json!([{"affected": true, "end": end}]);
+        let mut affected: Entries = [
+            // This year's fixes tell the newest release: 27.2.
+            entry("CVE-2026-1", "macos", below("27.1"), false),
+            entry("CVE-2026-2", "macos", below("27.2"), false),
+            // Fixed years ago; still affects an old release.
+            entry("CVE-2021-1", "macos", below("11.3"), false),
+            // A year read as a version, a range without an end and a default
+            // status without a fixed release: all still affect 27.2.
+            entry("CVE-2021-2", "macos", below("2021"), false),
+            entry(
+                "CVE-2021-3",
+                "macos",
+                serde_json::json!([{"affected": true, "start": "10.15"}]),
+                false,
+            ),
+            entry("CVE-2021-4", "macos", serde_json::json!([]), true),
+            // Not old enough to tell: it may still be unfixed.
+            entry("CVE-2025-1", "macos", serde_json::json!([]), true),
+            // A product without a recent CVE has no known newest release.
+            entry("CVE-2021-2", "putty", below("2021"), false),
+            // Inferred products are not checked.
+            entry("CVE-2026-1", "cpe:acme:tool", below("3.0"), false),
+            entry("CVE-2012-1", "cpe:acme:tool", serde_json::json!([]), true),
+        ]
+        .into_iter()
+        .map(|entry| ((entry.cve.clone(), entry.product.clone()), entry))
+        .collect();
+        let removed = drop_stale(&mut affected, &|cve| dates.get(cve).copied(), now);
+        assert_eq!(
+            removed,
+            BTreeMap::from([(
+                "macos".to_string(),
+                vec![
+                    "CVE-2021-2".to_string(),
+                    "CVE-2021-3".to_string(),
+                    "CVE-2021-4".to_string()
+                ]
+            )])
+        );
+        assert_eq!(affected.len(), 7);
+        assert!(affected.contains_key(&("CVE-2021-1".into(), "macos".into())));
+        assert!(affected.contains_key(&("CVE-2021-2".into(), "putty".into())));
+    }
+
+    #[test]
+    fn nvd_spans_without_a_version_are_left_out() {
+        let catalog =
+            catalog::Catalog::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog.toml"))
+                .unwrap();
+        let spans = |value: serde_json::Value| -> Vec<feed::Span> {
+            serde_json::from_value(value).unwrap()
+        };
+        // As an index written by an earlier version holds them.
+        let mut index = nvd::Index::default();
+        index.records.insert(
+            "CVE-2012-4929".into(),
+            nvd::NvdRecord {
+                products: BTreeMap::from([
+                    ("google:chrome".to_string(), spans(serde_json::json!([{"affected": true}]))),
+                    (
+                        "acme:tool".to_string(),
+                        spans(serde_json::json!([{"affected": true}, {"affected": true, "end": "2.0"}])),
+                    ),
+                    (
+                        "adobe:acrobat_reader_dc".to_string(),
+                        spans(serde_json::json!([{"affected": true, "end": "2020.013.20074"}])),
+                    ),
+                ]),
+                ..Default::default()
+            },
+        );
+        let mut affected = Entries::new();
+        let inferred = HashSet::from(["cpe:acme:tool".to_string()]);
+        add_nvd(
+            &mut affected,
+            &catalog,
+            &index,
+            &inferred.into_iter().collect(),
+        );
+        let products: Vec<&str> = affected
+            .keys()
+            .map(|(_, product)| product.as_str())
+            .collect();
+        assert_eq!(products, vec!["adobe-acrobat-reader", "cpe:acme:tool"]);
+        let tool = &affected[&("CVE-2012-4929".to_string(), "cpe:acme:tool".to_string())];
+        assert_eq!(tool.affects("1.9"), Some(true));
+        assert_eq!(tool.affects("2.0"), Some(false));
+        let reader = &affected[&(
+            "CVE-2012-4929".to_string(),
+            "adobe-acrobat-reader".to_string(),
+        )];
+        assert_eq!(reader.affects("20.013.20064"), Some(true));
+        assert_eq!(reader.affects("26.003.20112"), Some(false));
     }
 
     fn nvd_feed(modified: &str, keepass_fixed: &str) -> Vec<u8> {

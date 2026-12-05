@@ -1061,6 +1061,32 @@ impl Matcher {
         }
     }
 
+    /// Whether a `Software` matcher names this program, whatever its source
+    /// or publisher: a program a curated product names is that product's,
+    /// even in a copy (a Store package) the product does not check.
+    fn names_program(&self, item: &SoftwareRef<'_>, platform: Platform) -> bool {
+        let Matcher::Software {
+            platform: wanted,
+            names,
+            exclude_names,
+            package_names,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        *wanted == platform
+            && !exclude_names
+                .iter()
+                .any(|pattern| glob_matches(pattern, item.name))
+            && (names.iter().any(|pattern| glob_matches(pattern, item.name))
+                || item.package_name.is_some_and(|package| {
+                    package_names
+                        .iter()
+                        .any(|wanted| wanted.eq_ignore_ascii_case(package.trim()))
+                }))
+    }
+
     /// Whether an `Alias` matcher accepts software already found by name.
     fn accepts_alias(&self, item: &SoftwareRef<'_>, platform: Platform) -> bool {
         let Matcher::Alias {
@@ -1205,6 +1231,10 @@ impl ProductIndex {
                 }
             } else if platform != Platform::Linux
                 && !curated.contains(&(item.name.trim().to_string(), version.to_string()))
+                && !self.scanned.iter().any(|&(p, m)| {
+                    self.products[p].confidence.is_curated()
+                        && self.products[p].matchers[m].names_program(item, platform)
+                })
             {
                 for &(p, m) in self
                     .aliases
@@ -1853,6 +1883,51 @@ mod tests {
             }],
             confidence: Confidence::Inferred,
         }
+    }
+
+    #[test]
+    fn programs_a_curated_product_names_are_not_inferred_from_other_copies() {
+        // Edge seen only as its Store package: the curated product checks the
+        // registry copy, and the legacy EdgeHTML CPE (every version affected)
+        // must not claim the program instead.
+        let index = ProductIndex::new(vec![
+            Product {
+                key: "microsoft-edge".into(),
+                name: "Microsoft Edge".into(),
+                matchers: vec![Matcher::Software {
+                    platform: Platform::Windows,
+                    sources: vec!["registry".into()],
+                    names: vec!["Microsoft Edge".into()],
+                    exclude_names: vec![],
+                    publishers: vec!["Microsoft".into()],
+                    package_names: vec![],
+                    version: None,
+                }],
+                confidence: Confidence::Curated,
+            },
+            inferred(
+                "cpe:microsoft:edge",
+                &["Microsoft Edge", "edge"],
+                &["microsoft"],
+            ),
+            inferred("cpe:videolan:vlc", &["VLC media player"], &["videolan"]),
+        ]);
+        let found = index.observe(&Endpoint {
+            os_version: "Windows Server 2025 Standard",
+            os_build: "",
+            software: vec![
+                software(
+                    "Microsoft Edge",
+                    "156.0.4314.58",
+                    "Microsoft Corporation",
+                    "msix",
+                    Some("Microsoft.MicrosoftEdge.Stable"),
+                ),
+                software("VLC media player", "3.0.20", "VideoLAN", "registry", None),
+            ],
+        });
+        let keys: Vec<&str> = found.iter().map(|o| o.product.as_str()).collect();
+        assert_eq!(keys, vec!["cpe:videolan:vlc"]);
     }
 
     #[test]

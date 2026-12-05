@@ -1,6 +1,6 @@
 //! Downloads shared by all sources, and CISA KEV, FIRST EPSS and MSRC CVRF.
 //! Each download is cached so a failed fetch falls back to the previous copy.
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, MsrcBuilds};
 use crate::feed::{Affected, Kev, Span, VersionScheme};
 use anyhow::{bail, Context, Result};
 use chrono::{Datelike, NaiveDate, Utc};
@@ -104,6 +104,18 @@ pub async fn cached(
     cache: &Path,
     offline: bool,
 ) -> Result<Vec<u8>> {
+    Ok(cached_checked(client, url, cache, offline).await?.0)
+}
+
+/// `cached`, and whether the copy is known to be current: false when
+/// offline or when the download failed and an older copy stands in.
+pub async fn cached_checked(
+    client: &reqwest::Client,
+    url: &str,
+    cache: &Path,
+    offline: bool,
+) -> Result<(Vec<u8>, bool)> {
+    let mut current = false;
     if !offline {
         let result: Result<Option<Vec<u8>>> = async {
             let Some(response) = fetch(client, url, cache).await? else {
@@ -118,12 +130,14 @@ pub async fn cached(
         }
         .await;
         match result {
-            Ok(Some(bytes)) => return Ok(bytes),
-            Ok(None) => {}
+            Ok(Some(bytes)) => return Ok((bytes, true)),
+            Ok(None) => current = true,
             Err(error) => eprintln!("warning: {url}: {error}; using the cached copy"),
         }
     }
-    std::fs::read(cache).with_context(|| format!("No cached copy of {url} at {}", cache.display()))
+    let bytes = std::fs::read(cache)
+        .with_context(|| format!("No cached copy of {url} at {}", cache.display()))?;
+    Ok((bytes, current))
 }
 
 /// Streams a large download into `path` (replaced only when complete) when
@@ -251,9 +265,153 @@ fn recent(id: &str, months: u32) -> bool {
     (0..months as i32).contains(&age)
 }
 
-/// Fixed builds MSRC publishes for catalog products with `msrc` names; Edge,
-/// for one, ships Chromium fixes under its own build numbers.
-pub fn parse_msrc(document: &Value, catalog: &Catalog) -> Vec<Affected> {
+/// What MSRC says about catalog products with `msrc` names.
+#[derive(Debug, Default, PartialEq)]
+pub struct Msrc {
+    /// Fixed builds; Edge, for one, ships Chromium fixes under its own
+    /// build numbers.
+    pub affected: Vec<Affected>,
+    /// CVEs of products whose fixed builds the Microsoft 365 Apps release
+    /// notes list (`office_channels`), with the day MSRC published each.
+    pub office: Vec<OfficeCve>,
+}
+
+/// A CVE MSRC lists for a product with `office_channels`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OfficeCve {
+    pub cve: String,
+    pub product: String,
+    pub published: NaiveDate,
+    /// The fixed build, when MSRC names one ("16.0.14334.21048" for Office
+    /// LTSC) and does not link to the release notes.
+    pub fixed: Option<String>,
+}
+
+impl Msrc {
+    /// Adds a later document: its entries replace earlier ones of the same
+    /// CVE and product, and a CVE keeps its first publication day.
+    fn extend(&mut self, other: Msrc) {
+        for entry in other.affected {
+            self.affected
+                .retain(|known| !(known.cve == entry.cve && known.product == entry.product));
+            self.affected.push(entry);
+        }
+        for entry in other.office {
+            match self
+                .office
+                .iter_mut()
+                .find(|known| known.cve == entry.cve && known.product == entry.product)
+            {
+                Some(known) => {
+                    known.published = known.published.min(entry.published);
+                    if entry.fixed.is_some() {
+                        known.fixed = entry.fixed;
+                    }
+                }
+                None => self.office.push(entry),
+            }
+        }
+    }
+}
+
+/// Versions below the fixed build of each release line: MSRC lists one
+/// build per line still serviced (Edge 156.0.4314.98 for Extended Stable
+/// next to 157.0.4341.42).
+fn fixed_spans(mut fixes: Vec<String>) -> Vec<Span> {
+    fixes.sort_by(|a, b| crate::feed::compare_versions(a, b));
+    fixes.dedup();
+    let mut spans: Vec<Span> = fixes
+        .into_iter()
+        .map(|fixed| Span {
+            affected: true,
+            start: None,
+            start_inclusive: true,
+            end: Some(fixed),
+            end_inclusive: false,
+        })
+        .collect();
+    crate::cvelist::branch_ranges(&mut spans);
+    // Two builds of one line (a re-release) are one range, below the later.
+    let last_open = spans.iter().rposition(|span| span.start.is_none());
+    let mut index = 0;
+    spans.retain(|span| {
+        index += 1;
+        span.start.is_some() || Some(index - 1) == last_open
+    });
+    spans
+}
+
+fn below(fixes: Vec<String>, cve: &str, product: &str) -> Affected {
+    let spans = fixed_spans(fixes);
+    Affected {
+        cve: cve.to_string(),
+        product: product.to_string(),
+        fixed: crate::cvelist::fixed_text(&spans),
+        spans,
+        default_affected: false,
+        fix_url: None,
+        scheme: VersionScheme::Generic,
+    }
+}
+
+/// Office for Mac: MSRC names builds ("16.114.26101123") where endpoints
+/// report the version ("16.114", or "16.114.2" for a later update of that
+/// month, whose number MSRC does not give). The first build MSRC names of a
+/// version is that version; a later build of it counts as fixed by the next
+/// version, so every update of the month stays affected until then.
+fn office_mac_versions(affected: &mut [Affected], catalog: &Catalog) {
+    let products: Vec<&str> = catalog
+        .products
+        .iter()
+        .filter(|entry| entry.msrc_builds == MsrcBuilds::OfficeMac)
+        .map(|entry| entry.key.as_str())
+        .collect();
+    let parts = |build: &str| -> Option<(u64, u64, u64)> {
+        let mut numbers = build.split('.').map(|part| part.parse::<u64>().ok());
+        Some((numbers.next()??, numbers.next()??, numbers.next()??))
+    };
+    let ends = |entry: &Affected| -> Vec<(u64, u64, u64)> {
+        entry
+            .spans
+            .iter()
+            .filter_map(|span| parts(span.end.as_deref()?))
+            .collect()
+    };
+    let mut first: HashMap<(&str, u64, u64), u64> = HashMap::new();
+    for entry in affected.iter() {
+        let Some(product) = products.iter().find(|key| **key == entry.product) else {
+            continue;
+        };
+        for (major, minor, build) in ends(entry) {
+            let known = first.entry((product, major, minor)).or_insert(build);
+            *known = (*known).min(build);
+        }
+    }
+    let first: HashMap<(String, u64, u64), u64> = first
+        .into_iter()
+        .map(|((product, major, minor), build)| ((product.to_string(), major, minor), build))
+        .collect();
+    for entry in affected
+        .iter_mut()
+        .filter(|entry| products.contains(&entry.product.as_str()))
+    {
+        let versions: Vec<String> = ends(entry)
+            .into_iter()
+            .map(|(major, minor, build)| {
+                if first.get(&(entry.product.clone(), major, minor)) == Some(&build) {
+                    format!("{major}.{minor}")
+                } else {
+                    format!("{major}.{}", minor + 1)
+                }
+            })
+            .collect();
+        if !versions.is_empty() {
+            *entry = below(versions, &entry.cve, &entry.product);
+        }
+    }
+}
+
+pub fn parse_msrc(document: &Value, catalog: &Catalog) -> Msrc {
     let names: HashMap<&str, &str> = document
         .pointer("/ProductTree/FullProductName")
         .and_then(Value::as_array)
@@ -266,20 +424,22 @@ pub fn parse_msrc(document: &Value, catalog: &Catalog) -> Vec<Affected> {
             ))
         })
         .collect();
-    let product_key = |id: &str| {
-        let name = names.get(id)?;
+    let products = |id: &str| -> Vec<&crate::catalog::Entry> {
+        let Some(name) = names.get(id) else {
+            return Vec::new();
+        };
         catalog
             .products
             .iter()
-            .find(|entry| {
+            .filter(|entry| {
                 entry
                     .msrc
                     .iter()
                     .any(|wanted| wanted.eq_ignore_ascii_case(name.trim()))
             })
-            .map(|entry| entry.key.clone())
+            .collect()
     };
-    let mut affected: Vec<Affected> = Vec::new();
+    let mut msrc = Msrc::default();
     for vulnerability in document
         .get("Vulnerability")
         .and_then(Value::as_array)
@@ -293,20 +453,27 @@ pub fn parse_msrc(document: &Value, catalog: &Catalog) -> Vec<Affected> {
         else {
             continue;
         };
+        let published = vulnerability
+            .get("RevisionHistory")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|revision| revision.get("Date")?.as_str()?.get(..10))
+            .filter_map(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+            .min();
+        // Fixed builds per product, in the document's order.
+        let mut fixes: Vec<(String, Vec<String>)> = Vec::new();
         for remediation in vulnerability
             .get("Remediations")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
         {
-            let Some(fixed) = remediation
+            let fixed = remediation
                 .get("FixedBuild")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|fixed| fixed.chars().next().is_some_and(|c| c.is_ascii_digit()))
-            else {
-                continue;
-            };
+                .filter(|fixed| fixed.chars().next().is_some_and(|c| c.is_ascii_digit()));
             for id in remediation
                 .get("ProductID")
                 .and_then(Value::as_array)
@@ -314,34 +481,51 @@ pub fn parse_msrc(document: &Value, catalog: &Catalog) -> Vec<Affected> {
                 .flatten()
                 .filter_map(Value::as_str)
             {
-                let Some(product) = product_key(id) else {
-                    continue;
-                };
-                if affected
-                    .iter()
-                    .any(|entry| entry.cve == cve && entry.product == product)
-                {
-                    continue;
+                for product in products(id) {
+                    if !product.office_channels.is_empty() {
+                        // Builds differ by update channel: the release
+                        // notes name them (MSRC mostly links there).
+                        let known = msrc
+                            .office
+                            .iter_mut()
+                            .find(|entry| entry.cve == cve && entry.product == product.key);
+                        match (known, published) {
+                            // The 32-bit and 64-bit editions share a build.
+                            (Some(known), _) => {
+                                if let Some(fixed) = fixed {
+                                    let later = known.fixed.as_deref().is_none_or(|known| {
+                                        crate::feed::compare_versions(known, fixed).is_lt()
+                                    });
+                                    if later {
+                                        known.fixed = Some(fixed.to_string());
+                                    }
+                                }
+                            }
+                            (None, Some(published)) => msrc.office.push(OfficeCve {
+                                cve: cve.to_string(),
+                                product: product.key.clone(),
+                                published,
+                                fixed: fixed.map(String::from),
+                            }),
+                            (None, None) => {}
+                        }
+                        continue;
+                    }
+                    let Some(fixed) = fixed else {
+                        continue;
+                    };
+                    match fixes.iter_mut().find(|(key, _)| *key == product.key) {
+                        Some((_, builds)) => builds.push(fixed.to_string()),
+                        None => fixes.push((product.key.clone(), vec![fixed.to_string()])),
+                    }
                 }
-                affected.push(Affected {
-                    cve: cve.to_string(),
-                    product,
-                    spans: vec![Span {
-                        affected: true,
-                        start: None,
-                        start_inclusive: true,
-                        end: Some(fixed.to_string()),
-                        end_inclusive: false,
-                    }],
-                    default_affected: false,
-                    fixed: Some(fixed.to_string()),
-                    fix_url: None,
-                    scheme: VersionScheme::Generic,
-                });
             }
         }
+        for (product, builds) in fixes {
+            msrc.affected.push(below(builds, cve, &product));
+        }
     }
-    affected
+    msrc
 }
 
 /// Downloads changed monthly CVRF documents only; unchanged months are read
@@ -352,7 +536,7 @@ pub async fn msrc(
     months: u32,
     catalog: &Catalog,
     offline: bool,
-) -> Result<Vec<Affected>> {
+) -> Result<Msrc> {
     let directory = cache.join("msrc");
     std::fs::create_dir_all(&directory)?;
     let updates: Value = serde_json::from_slice(
@@ -370,7 +554,7 @@ pub async fn msrc(
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    let mut affected = Vec::new();
+    let mut msrc = Msrc::default();
     for update in updates
         .get("value")
         .and_then(Value::as_array)
@@ -403,16 +587,12 @@ pub async fn msrc(
         };
         let document: Value = serde_json::from_slice(&bytes)
             .with_context(|| format!("Invalid MSRC document {id}"))?;
-        for entry in parse_msrc(&document, catalog) {
-            // A later revision of the same CVE in another month replaces it.
-            affected.retain(|known: &Affected| {
-                !(known.cve == entry.cve && known.product == entry.product)
-            });
-            affected.push(entry);
-        }
+        // A later revision of the same CVE in another month replaces it.
+        msrc.extend(parse_msrc(&document, catalog));
     }
     std::fs::write(&index_path, serde_json::to_vec_pretty(&index)?)?;
-    Ok(affected)
+    office_mac_versions(&mut msrc.affected, catalog);
+    Ok(msrc)
 }
 
 #[cfg(test)]
@@ -447,11 +627,114 @@ mod tests {
                 {"Type": 2, "ProductID": ["12390"], "FixedBuild": "10.0.26100.6899"},
                 {"Type": 3, "ProductID": ["11655"], "URL": "https://example.com"}]}]
         });
-        let affected = parse_msrc(&document, &catalog);
+        let affected = parse_msrc(&document, &catalog).affected;
         assert_eq!(affected.len(), 1);
         assert_eq!(affected[0].product, "microsoft-edge");
         assert_eq!(affected[0].affects("141.0.3537.57"), Some(true));
         assert_eq!(affected[0].affects("141.0.3537.71"), Some(false));
+    }
+
+    #[test]
+    fn msrc_lists_one_fixed_build_per_release_line() {
+        let catalog =
+            Catalog::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog.toml")).unwrap();
+        // Two product IDs carry the same name: the stable build and the one
+        // before it; Extended Stable is a name of its own.
+        let document = serde_json::json!({
+            "ProductTree": {"FullProductName": [
+                {"ProductID": "1", "Value": "Microsoft Edge (Chromium-based)"},
+                {"ProductID": "2", "Value": "Microsoft Edge (Chromium-based)"},
+                {"ProductID": "3", "Value": "Microsoft Edge (Chromium-based) Extended Stable"}]},
+            "Vulnerability": [
+                {"CVE": "CVE-2026-1", "Remediations": [
+                    {"ProductID": ["1"], "FixedBuild": "157.0.4341.42"},
+                    {"ProductID": ["2"], "FixedBuild": "156.0.4314.98"}]},
+                {"CVE": "CVE-2026-2", "Remediations": [
+                    {"ProductID": ["1"], "FixedBuild": "157.0.4341.42"},
+                    {"ProductID": ["3"], "FixedBuild": "156.0.4314.98"}]},
+                {"CVE": "CVE-2026-3", "Remediations": [
+                    {"ProductID": ["1"], "FixedBuild": "154.0.4258.37"},
+                    {"ProductID": ["2"], "FixedBuild": "154.0.4258.38"}]}]
+        });
+        let mut affected = parse_msrc(&document, &catalog).affected;
+        affected.sort_by(|a, b| a.cve.cmp(&b.cve));
+        // A build released again within its line is one range.
+        let again = affected.pop().unwrap();
+        assert_eq!(again.spans.len(), 1);
+        assert_eq!(again.affects("154.0.4258.37"), Some(true));
+        assert_eq!(again.affects("154.0.4258.38"), Some(false));
+        assert_eq!(again.fixed.as_deref(), Some("154.0.4258.38"));
+        assert_eq!(affected.len(), 2);
+        for entry in &affected {
+            assert_eq!(entry.product, "microsoft-edge");
+            for (version, expected) in [
+                ("156.0.4314.58", true),
+                ("156.0.4314.98", false),
+                ("156.0.4314.120", false),
+                ("157.0.4341.30", true),
+                ("157.0.4341.42", false),
+                ("155.0.4283.48", true),
+            ] {
+                assert_eq!(entry.affects(version), Some(expected), "{version}");
+            }
+            assert_eq!(entry.fixed.as_deref(), Some("157.0.4341.42, 156.0.4314.98"));
+        }
+    }
+
+    #[test]
+    fn office_cves_are_dated_and_mac_builds_become_versions() {
+        let catalog =
+            Catalog::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog.toml")).unwrap();
+        let document = serde_json::json!({
+            "ProductTree": {"FullProductName": [
+                {"ProductID": "1", "Value": "Microsoft 365 Apps for Enterprise for 64-bit Systems"},
+                {"ProductID": "2", "Value": "Microsoft Office LTSC 2024 for 64-bit editions"},
+                {"ProductID": "3", "Value": "Microsoft Office LTSC for Mac 2024"}]},
+            "Vulnerability": [
+                {"CVE": "CVE-2026-1",
+                 "RevisionHistory": [{"Date": "2026-10-20T08:00:00"}, {"Date": "2026-10-15T07:00:00"}],
+                 "Remediations": [
+                    {"ProductID": ["1"], "FixedBuild": "https://aka.ms/OfficeSecurityReleases"},
+                    {"ProductID": ["2"], "FixedBuild": "16.0.17932.21056"},
+                    {"ProductID": ["3"], "FixedBuild": "16.114.26101123"}]},
+                {"CVE": "CVE-2026-2",
+                 "RevisionHistory": [{"Date": "2026-10-28T07:00:00"}],
+                 "Remediations": [{"ProductID": ["3"], "FixedBuild": "16.114.26102719"}]}]
+        });
+        let mut msrc = parse_msrc(&document, &catalog);
+        let day = NaiveDate::from_ymd_opt(2026, 10, 15).unwrap();
+        // Channel builds come from the release notes: the day counts, and
+        // the build MSRC names for an edition.
+        assert_eq!(
+            msrc.office,
+            vec![
+                OfficeCve {
+                    cve: "CVE-2026-1".into(),
+                    product: "microsoft-365-apps".into(),
+                    published: day,
+                    fixed: None
+                },
+                OfficeCve {
+                    cve: "CVE-2026-1".into(),
+                    product: "microsoft-office-ltsc-2024".into(),
+                    published: day,
+                    fixed: Some("16.0.17932.21056".into())
+                },
+            ]
+        );
+        office_mac_versions(&mut msrc.affected, &catalog);
+        assert_eq!(msrc.affected.len(), 2);
+        let (first, later) = (&msrc.affected[0], &msrc.affected[1]);
+        assert_eq!(first.product, "microsoft-office-mac");
+        // The month's first build is the version endpoints report.
+        assert_eq!(first.fixed.as_deref(), Some("16.114"));
+        assert_eq!(first.affects("16.113.3"), Some(true));
+        assert_eq!(first.affects("16.114"), Some(false));
+        // A later build of the month: fixed for certain by the next version.
+        assert_eq!(later.fixed.as_deref(), Some("16.115"));
+        assert_eq!(later.affects("16.114"), Some(true));
+        assert_eq!(later.affects("16.114.1"), Some(true));
+        assert_eq!(later.affects("16.115"), Some(false));
     }
 
     #[test]

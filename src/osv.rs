@@ -74,6 +74,10 @@ pub struct Entry {
     /// Minor release of a Red Hat stream ("10.2"); later streams win.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<u32>,
+    /// Module stream whose versions the package follows ("16" for
+    /// postgresql 16.14 of "postgresql:16"): the fix is for that line only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -102,6 +106,8 @@ struct Record {
     #[serde(default)]
     related: Option<Vec<String>>,
     #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
     affected: Vec<Affected>,
 }
 
@@ -110,6 +116,26 @@ struct Affected {
     package: Package,
     #[serde(default)]
     ranges: Vec<Range>,
+    #[serde(default)]
+    ecosystem_specific: Option<Specific>,
+}
+
+#[derive(Deserialize)]
+struct Specific {
+    #[serde(default)]
+    urgency: Option<String>,
+}
+
+impl Affected {
+    /// Debian's "unimportant": the flaw does not affect the binary packages
+    /// (code that is not built, a non-issue in practice). Its tracker does
+    /// not count such packages as vulnerable, with or without a fixed version.
+    fn unimportant(&self) -> bool {
+        self.ecosystem_specific
+            .as_ref()
+            .and_then(|specific| specific.urgency.as_deref())
+            .is_some_and(|urgency| urgency.eq_ignore_ascii_case("unimportant"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -177,6 +203,74 @@ pub fn product(ecosystem: &str, package: &str) -> Option<(String, Matcher, Optio
         ["Rocky Linux", release] if is_release(release) => Some(rpm("rocky", release, None)),
         _ => None,
     }
+}
+
+/// The stream of a module erratum, when numeric: "16" for "Red Hat Security
+/// Advisory: postgresql:16 security update" or "Important: postgresql:16
+/// security update", "2.4" for "httpd:2.4/mod_http2".
+fn module_stream(summary: &str) -> Option<&str> {
+    let (_, stream) = summary
+        .split_whitespace()
+        .find(|word| word.contains(':') && !word.ends_with(':'))?
+        .split_once(':')?;
+    let end = stream
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(stream.len());
+    let stream = stream[..end].trim_end_matches('.');
+    stream
+        .starts_with(|c: char| c.is_ascii_digit())
+        .then_some(stream)
+}
+
+/// "epoch:" prefix (kept as written) and upstream version of an RPM version.
+fn rpm_upstream(version: &str) -> (&str, &str) {
+    let (epoch, rest) = match version.split_once(':') {
+        Some((epoch, rest)) if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) => {
+            (&version[..=epoch.len()], rest)
+        }
+        _ => ("", version),
+    };
+    (epoch, rest.split('-').next().unwrap_or(rest))
+}
+
+/// The release line a module erratum fixes for a package. A module is
+/// fixed once per stream ("nodejs:22", "nodejs:24"), and the packages of
+/// one stream never move to another: nodejs 24.21.0 of "nodejs:24" is on
+/// line "24". A package numbered on its own (npm 11.6.2 in that module)
+/// is on the line of its major version, "11", which keeps the fix away
+/// from the npm 10 of "nodejs:22". Streams without a number ("virt:rhel")
+/// are the only one of their module and have no line.
+fn module_line(summary: Option<&str>, spans: &[Span]) -> Option<String> {
+    let [span] = spans else {
+        return None;
+    };
+    let fixed = span.end.as_deref().filter(|_| span.start.is_none())?;
+    if !fixed.contains(".module") {
+        return None;
+    }
+    let stream = module_stream(summary?)?;
+    let (_, upstream) = rpm_upstream(fixed);
+    let follows = upstream
+        .strip_prefix(stream)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+    if follows {
+        return Some(stream.to_string());
+    }
+    let major: String = upstream.chars().take_while(char::is_ascii_digit).collect();
+    (!major.is_empty()).then_some(major)
+}
+
+/// The stream after "16" is "17", after "10.11" is "10.12".
+fn next_line(line: &str) -> Option<String> {
+    let (head, last) = match line.rsplit_once('.') {
+        Some((head, last)) => (Some(head), last),
+        None => (None, line),
+    };
+    let next = last.parse::<u64>().ok()? + 1;
+    Some(match head {
+        Some(head) => format!("{head}.{next}"),
+        None => next.to_string(),
+    })
 }
 
 pub fn scheme(product: &str) -> VersionScheme {
@@ -249,7 +343,7 @@ fn parse_record(json: &[u8]) -> Result<Parsed> {
     cves.dedup();
     let mut entries = Vec::new();
     if record.withdrawn.is_none() {
-        for affected in &record.affected {
+        for affected in record.affected.iter().filter(|entry| !entry.unimportant()) {
             let Some((product, _, stream)) =
                 product(&affected.package.ecosystem, &affected.package.name)
             else {
@@ -264,12 +358,17 @@ fn parse_record(json: &[u8]) -> Result<Parsed> {
             if spans.is_empty() {
                 continue;
             }
+            let line = match scheme(&product) {
+                VersionScheme::Rpm => module_line(record.summary.as_deref(), &spans),
+                _ => None,
+            };
             for cve in &cves {
                 entries.push(Entry {
                     cve: cve.clone(),
                     product: product.clone(),
                     spans: spans.clone(),
                     stream,
+                    line: line.clone(),
                 });
             }
         }
@@ -446,52 +545,126 @@ pub async fn update(
     Ok(index)
 }
 
+/// What the records of one Red Hat stream say about a (CVE, product).
+#[derive(Default)]
+struct Fixes {
+    /// Spans of errata that are not for one module line.
+    spans: Vec<Span>,
+    /// First fix per module line.
+    lines: BTreeMap<String, String>,
+}
+
+impl Fixes {
+    fn add(&mut self, entry: &Entry, scheme: VersionScheme) {
+        let lower = |known: &str, new: &str| scheme.compare(new, known) == Ordering::Less;
+        if let (Some(line), Some(fixed)) = (
+            &entry.line,
+            entry.spans.first().and_then(|s| s.end.as_ref()),
+        ) {
+            match self.lines.get_mut(line) {
+                Some(known) if lower(known, fixed) => *known = fixed.clone(),
+                Some(_) => {}
+                None => {
+                    self.lines.insert(line.clone(), fixed.clone());
+                }
+            }
+            return;
+        }
+        let below = |spans: &[Span]| {
+            spans.len() == 1 && spans[0].start.is_none() && !spans[0].end_inclusive
+        };
+        if below(&self.spans) && below(&entry.spans) {
+            let (known, new) = (&self.spans[0].end, &entry.spans[0].end);
+            if let (Some(known), Some(new)) = (known, new) {
+                if lower(known, new) {
+                    self.spans = entry.spans.clone();
+                }
+            }
+        } else {
+            for span in &entry.spans {
+                if !self.spans.contains(span) {
+                    self.spans.push(span.clone());
+                }
+            }
+        }
+    }
+
+    /// Each module line is affected from its first version up to its fix
+    /// and fixed from there to the next line, whatever other errata say
+    /// about versions around it.
+    fn spans(self) -> Vec<Span> {
+        let mut spans = self.spans;
+        for (line, fixed) in self.lines {
+            let epoch = rpm_upstream(&fixed).0.to_string();
+            spans.push(Span {
+                affected: true,
+                start: Some(format!("{epoch}{line}")),
+                start_inclusive: true,
+                end: Some(fixed.clone()),
+                end_inclusive: false,
+            });
+            if let Some(next) = next_line(&line) {
+                spans.push(Span {
+                    affected: false,
+                    start: Some(fixed),
+                    start_inclusive: true,
+                    end: Some(format!("{epoch}{next}")),
+                    end_inclusive: false,
+                });
+            }
+        }
+        spans
+    }
+}
+
 /// Affected versions per (CVE, product) across records. Red Hat lists a CVE
 /// again in later errata and per minor stream; the latest stream counts,
-/// and within it the first fix ("below X") does.
+/// and within it the first fix ("below X") does. A module is fixed once per
+/// stream ("postgresql:15", "postgresql:16"): each is a line of its own, so
+/// that the fix of one does not stand for the other.
 pub fn merge(indexes: &[&Index]) -> BTreeMap<(String, String), Vec<Span>> {
-    let mut best: BTreeMap<(String, String), (Option<u32>, Vec<Span>)> = BTreeMap::new();
+    let mut best: BTreeMap<(String, String), (Option<u32>, Fixes)> = BTreeMap::new();
     for entry in indexes
         .iter()
         .flat_map(|index| index.records.values())
         .flatten()
     {
-        let key = (entry.cve.clone(), entry.product.clone());
         let scheme = scheme(&entry.product);
-        match best.get_mut(&key) {
-            None => {
-                best.insert(key, (entry.stream, entry.spans.clone()));
+        let (stream, fixes) = best
+            .entry((entry.cve.clone(), entry.product.clone()))
+            .or_insert_with(|| (entry.stream, Fixes::default()));
+        match entry.stream.cmp(stream) {
+            Ordering::Greater => {
+                *stream = entry.stream;
+                *fixes = Fixes::default();
+                fixes.add(entry, scheme);
             }
-            Some((stream, spans)) => match entry.stream.cmp(stream) {
-                Ordering::Greater => {
-                    *stream = entry.stream;
-                    *spans = entry.spans.clone();
-                }
-                Ordering::Less => {}
-                Ordering::Equal => {
-                    let below = |spans: &[Span]| {
-                        spans.len() == 1 && spans[0].start.is_none() && !spans[0].end_inclusive
-                    };
-                    if below(spans) && below(&entry.spans) {
-                        let (known, new) = (&spans[0].end, &entry.spans[0].end);
-                        if let (Some(known), Some(new)) = (known, new) {
-                            if scheme.compare(new, known) == Ordering::Less {
-                                *spans = entry.spans.clone();
-                            }
-                        }
-                    } else {
-                        for span in &entry.spans {
-                            if !spans.contains(span) {
-                                spans.push(span.clone());
-                            }
-                        }
-                    }
-                }
-            },
+            Ordering::Less => {}
+            Ordering::Equal => fixes.add(entry, scheme),
         }
     }
     best.into_iter()
-        .map(|(key, (_, spans))| (key, spans))
+        .map(|(key, (_, fixes))| (key, fixes.spans()))
+        .collect()
+}
+
+/// Source packages of Debian's signed kernel images. An installed
+/// "linux-image-6.1.0-37-amd64" is built from "linux-signed-amd64" with the
+/// version of the "linux" source that Debian's tracker lists.
+fn signed_kernel_sources(package: &str) -> Vec<String> {
+    let suffix = match package.strip_prefix("linux") {
+        Some("") => "",
+        // "linux-6.1", the newer kernel of an older release.
+        Some(rest)
+            if rest.starts_with('-') && rest[1..].starts_with(|c: char| c.is_ascii_digit()) =>
+        {
+            rest
+        }
+        _ => return Vec::new(),
+    };
+    ["amd64", "arm64", "i386"]
+        .iter()
+        .map(|arch| format!("linux-signed{suffix}-{arch}"))
         .collect()
 }
 
@@ -509,10 +682,20 @@ pub fn feed_product(key: &str) -> Option<Product> {
         _ => return None,
     };
     let (product_key, matcher, _) = product(&ecosystem, package)?;
+    let mut matchers = vec![matcher];
+    if distro == "debian" {
+        matchers.extend(signed_kernel_sources(package).into_iter().map(|source| {
+            Matcher::DebPackage {
+                distro: distro.into(),
+                release: release.into(),
+                source,
+            }
+        }));
+    }
     Some(Product {
         key: product_key,
         name: format!("{package} ({})", feed::release_name(distro, release)),
-        matchers: vec![matcher],
+        matchers,
         confidence: Confidence::Curated,
     })
 }
@@ -619,6 +802,7 @@ mod tests {
             product: product.into(),
             spans: vec![span(None, Some("1.0".into()), false)],
             stream: None,
+            line: None,
         };
         let mut index = Index::default();
         // An old record still names the ended release next to a live one...
@@ -695,6 +879,7 @@ mod tests {
             product: product.into(),
             spans: vec![span(None, Some(fixed.into()), false)],
             stream,
+            line: None,
         };
         let mut a = Index::default();
         a.records.insert(
@@ -721,6 +906,222 @@ mod tests {
         };
         assert_eq!(end("rpm:rhel:9:pkg"), "0:1.0-2.el9");
         assert_eq!(end("rpm:rhel:10:pkg"), "0:1.0-4.el10_2");
+    }
+
+    fn affects(spans: &[Span], version: &str) -> Option<bool> {
+        crate::feed::Affected {
+            cve: "CVE-1".into(),
+            product: "rpm:rhel:9:pkg".into(),
+            spans: spans.to_vec(),
+            default_affected: false,
+            fixed: None,
+            fix_url: None,
+            scheme: VersionScheme::Rpm,
+        }
+        .affects(version)
+    }
+
+    #[test]
+    fn each_module_stream_is_fixed_on_its_own() {
+        let erratum = |id: &str, summary: &str, packages: &[(&str, &str)]| {
+            let affected: Vec<serde_json::Value> = packages
+                .iter()
+                .map(|(name, fixed)| {
+                    serde_json::json!({
+                        "package": {"name": name, "ecosystem": "Red Hat:enterprise_linux:9::appstream"},
+                        "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": fixed}]}]})
+                })
+                .collect();
+            let record = serde_json::json!({"id": id, "summary": summary,
+                "upstream": ["CVE-1"], "affected": affected});
+            parse_record(record.to_string().as_bytes()).unwrap()
+        };
+        let mut index = Index::default();
+        for record in [
+            erratum(
+                "RHSA-1",
+                "Red Hat Security Advisory: nodejs:22 security update",
+                &[
+                    ("nodejs", "1:22.23.4-2.module+el9.8.0+25286+62e50b69"),
+                    ("npm", "1:10.9.4-1.22.23.4.2.module+el9.8.0+25286+62e50b69"),
+                ],
+            ),
+            erratum(
+                "RHSA-2",
+                "Red Hat Security Advisory: nodejs:24 security, bug fix, and enhancement update",
+                &[
+                    ("nodejs", "1:24.21.0-1.module+el9.8.0+24924+cd677006"),
+                    ("npm", "1:11.6.2-1.24.21.0.1.module+el9.8.0+24924+cd677006"),
+                ],
+            ),
+            // The release's own package and a module of another product.
+            erratum(
+                "RHSA-3",
+                "Red Hat Security Advisory: postgresql security update",
+                &[("postgresql", "0:13.23-3.el9_8")],
+            ),
+            erratum(
+                "RHSA-4",
+                "Red Hat Security Advisory: postgresql:16 security update",
+                &[("postgresql", "0:16.14-1.module+el9.8.0+24360+ff98e86a")],
+            ),
+            // A module with a single, unnumbered stream is fixed as a whole.
+            erratum(
+                "RHSA-5",
+                "Red Hat Security Advisory: virt:rhel security update",
+                &[("qemu-kvm", "15:6.2.0-53.module+el8.10.0+22375+ea5e8167.2")],
+            ),
+        ] {
+            apply(&mut index, record);
+        }
+        let merged = merge(&[&index]);
+        let spans =
+            |package: &str| &merged[&("CVE-1".to_string(), format!("rpm:rhel:9:{package}"))];
+        for (package, version, expected) in [
+            // An old build of either stream is affected, the fixed ones not:
+            // the fix of "nodejs:22" says nothing about "nodejs:24".
+            ("nodejs", "1:22.23.1-1.module+el9.8.0+24457+996af7aa", true),
+            ("nodejs", "1:22.23.4-2.module+el9.8.0+25286+62e50b69", false),
+            ("nodejs", "1:22.23.5-1.module+el9.9.0+25405+f3e7a8c4", false),
+            ("nodejs", "1:24.18.0-1.module+el9.8.0+24456+b244c3b4", true),
+            ("nodejs", "1:24.21.0-1.module+el9.8.0+24924+cd677006", false),
+            // A stream no erratum names is not judged.
+            ("nodejs", "1:20.20.2-1.module+el9.7.0+24193+41b7b572", false),
+            // npm is numbered on its own: version 10 belongs to "nodejs:22".
+            (
+                "npm",
+                "1:10.9.3-1.22.23.1.1.module+el9.8.0+24457+996af7aa",
+                true,
+            ),
+            (
+                "npm",
+                "1:10.9.4-1.22.23.4.2.module+el9.8.0+25286+62e50b69",
+                false,
+            ),
+            (
+                "npm",
+                "1:11.5.0-1.24.18.0.1.module+el9.8.0+24456+b244c3b4",
+                true,
+            ),
+            (
+                "npm",
+                "1:11.6.2-1.24.21.0.1.module+el9.8.0+24924+cd677006",
+                false,
+            ),
+            ("postgresql", "0:13.22-1.el9_6", true),
+            ("postgresql", "0:13.23-11.el9_9", false),
+            (
+                "postgresql",
+                "0:16.10-1.module+el9.6.0+23426+5c9b9d5b",
+                true,
+            ),
+            (
+                "postgresql",
+                "0:16.14-1.module+el9.8.0+24360+ff98e86a",
+                false,
+            ),
+            (
+                "postgresql",
+                "0:15.20-1.module+el9.9.0+25460+84732953",
+                false,
+            ),
+            (
+                "qemu-kvm",
+                "15:6.2.0-40.module+el8.9.0+20867+9a6a0901.2",
+                true,
+            ),
+            (
+                "qemu-kvm",
+                "15:6.2.0-53.module+el8.10.0+22375+ea5e8167.2",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                affects(spans(package), version),
+                Some(expected),
+                "{package} {version}"
+            );
+        }
+        // AlmaLinux writes ".module_el9" and no epoch 0.
+        let alma = serde_json::json!({"id": "ALSA-1", "summary": "Important: postgresql:16 security update",
+            "related": ["CVE-1"], "affected": [{
+                "package": {"name": "postgresql", "ecosystem": "AlmaLinux:9"},
+                "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"},
+                    {"fixed": "16.14-1.module_el9.8.0+266+1e661e97"}]}]}]});
+        let entries = parse_record(alma.to_string().as_bytes()).unwrap().entries;
+        assert_eq!(entries[0].line.as_deref(), Some("16"));
+        assert_eq!(
+            module_stream("Important: httpd:2.4/mod_http2 security update"),
+            Some("2.4")
+        );
+        assert_eq!(
+            module_stream("Red Hat Security Advisory: idm:DL1 security update"),
+            None
+        );
+        assert_eq!(next_line("10.11").as_deref(), Some("10.12"));
+    }
+
+    #[test]
+    fn debian_unimportant_flaws_are_not_listed() {
+        // Debian: "Only affects OpenSSH when used with musl libc, Debian
+        // built binary packages are not affected".
+        let record = serde_json::json!({
+            "id": "DEBIAN-CVE-2026-1", "upstream": ["CVE-2026-1"],
+            "affected": [
+                {"package": {"name": "openssh", "ecosystem": "Debian:12"},
+                 "ecosystem_specific": {"urgency": "unimportant"},
+                 "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}]},
+                {"package": {"name": "openssh", "ecosystem": "Debian:13"},
+                 "ecosystem_specific": {"urgency": "unimportant"},
+                 "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1:10.6p2-1"}]}]},
+                {"package": {"name": "dropbear", "ecosystem": "Debian:12"},
+                 "ecosystem_specific": {"urgency": "not yet assigned"},
+                 "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}]},
+                {"package": {"name": "old", "ecosystem": "Debian:12"},
+                 "ecosystem_specific": {"urgency": "end-of-life"},
+                 "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}]}
+            ]
+        });
+        let entries = parse_record(record.to_string().as_bytes()).unwrap().entries;
+        let products: Vec<&str> = entries.iter().map(|e| e.product.as_str()).collect();
+        assert_eq!(products, ["deb:debian:12:dropbear", "deb:debian:12:old"]);
+    }
+
+    #[test]
+    fn debian_kernels_match_their_signed_packages() {
+        let sources = |key: &str| -> Vec<String> {
+            feed_product(key)
+                .unwrap()
+                .matchers
+                .iter()
+                .map(|matcher| match matcher {
+                    Matcher::DebPackage { source, .. } => source.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(
+            sources("deb:debian:12:linux"),
+            [
+                "linux",
+                "linux-signed-amd64",
+                "linux-signed-arm64",
+                "linux-signed-i386"
+            ]
+        );
+        assert_eq!(
+            sources("deb:debian:11:linux-6.1"),
+            [
+                "linux-6.1",
+                "linux-signed-6.1-amd64",
+                "linux-signed-6.1-arm64",
+                "linux-signed-6.1-i386"
+            ]
+        );
+        // Ubuntu's kernel packages name "linux" themselves.
+        assert_eq!(sources("deb:ubuntu:24.04:linux"), ["linux"]);
+        assert_eq!(sources("deb:debian:12:linux-firmware"), ["linux-firmware"]);
+        assert_eq!(sources("deb:debian:12:linuxptp"), ["linuxptp"]);
     }
 
     #[test]
