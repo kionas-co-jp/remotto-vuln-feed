@@ -224,6 +224,79 @@ fn write_gzip_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_atomic(path, &encoder.finish()?)
 }
 
+/// A record's digest: the first 128 bits of the SHA-256 of its JSON.
+type Digest = [u8; 16];
+
+/// What a channel published, by record key: each record's digest, which is
+/// all a delta needs. Kept as hex in the state; files of earlier builds
+/// hold the JSON itself and are read as its digest, one record at a time.
+#[derive(Debug, Default, PartialEq)]
+struct Published(BTreeMap<String, Digest>);
+
+impl Published {
+    fn digest(record: &Record) -> Result<Digest> {
+        Ok(Self::digest_json(&serde_json::to_vec(record)?))
+    }
+
+    /// Reads a channel's state as it decompresses: inflated, a large
+    /// channel's file of an earlier build is close to a gigabyte.
+    fn read(path: &Path) -> Result<Self> {
+        let Ok(file) = std::fs::File::open(path) else {
+            return Ok(Self::default());
+        };
+        let reader = std::io::BufReader::new(flate2::read::GzDecoder::new(file));
+        serde_json::from_reader(reader).with_context(|| format!("Invalid {}", path.display()))
+    }
+
+    fn digest_json(json: &[u8]) -> Digest {
+        use sha2::Digest as _;
+        let full = sha2::Sha256::digest(json);
+        let mut digest = Digest::default();
+        let length = digest.len();
+        digest.copy_from_slice(&full[..length]);
+        digest
+    }
+}
+
+impl Serialize for Published {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, digest) in &self.0 {
+            map.serialize_entry(key, &hex::encode(digest))?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Published {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Published;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("published records by key")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Published, A::Error> {
+                let mut published = BTreeMap::new();
+                while let Some((key, value)) = map.next_entry::<String, String>()? {
+                    let mut digest = Digest::default();
+                    // Record JSON is an object, never hex digits.
+                    if hex::decode_to_slice(&value, &mut digest).is_err() {
+                        digest = Published::digest_json(value.as_bytes());
+                    }
+                    published.insert(key, digest);
+                }
+                Ok(Published(published))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
 fn load_private_key(path: &Path) -> Result<RsaPrivateKey> {
     let pem =
         std::fs::read_to_string(path).with_context(|| format!("Cannot read {}", path.display()))?;
@@ -543,37 +616,78 @@ fn order(kind: RecordKind) -> u8 {
     }
 }
 
-fn snapshot_ops(records: &BTreeMap<String, Record>) -> Vec<Op> {
-    let mut ops: Vec<Op> = records
-        .values()
-        .map(|record| Op::Put {
-            record: record.clone(),
-        })
-        .collect();
-    ops.sort_by_key(|op| match op {
-        Op::Put { record } => order(record.kind()),
-        Op::Delete { kind, .. } => 3 + order(*kind),
-    });
-    ops
+/// A put of a borrowed record, written as `Op::Put` is.
+#[derive(Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum PutRef<'a> {
+    Put { record: &'a Record },
+}
+
+/// A snapshot's body as `feed::encode_ops` writes it: a put of every
+/// record, products before the CVE records and the entries that refer to
+/// them. Records are encoded where they are: copied into operations, a
+/// large channel's would take hundreds of megabytes more.
+fn snapshot_body(records: &BTreeMap<String, Record>) -> Result<Vec<u8>> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    let mut kinds = [RecordKind::Product, RecordKind::Cve, RecordKind::Affected];
+    kinds.sort_by_key(|kind| order(*kind));
+    for kind in kinds {
+        for record in records.values().filter(|record| record.kind() == kind) {
+            serde_json::to_writer(&mut encoder, &PutRef::Put { record })?;
+            encoder.write_all(b"\n")?;
+        }
+    }
+    Ok(encoder.finish()?)
+}
+
+/// A signed snapshot or delta of `records` records with this body, as
+/// `feed::build_data` makes it.
+#[allow(clippy::too_many_arguments)]
+fn seal_data(
+    key: &RsaPrivateKey,
+    kind: Kind,
+    channel: &str,
+    feed_id: &str,
+    base_version: Option<u64>,
+    version: u64,
+    generated_at: DateTime<Utc>,
+    records: usize,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    let header = feed::Header {
+        format: feed::FORMAT,
+        kind,
+        channel: channel.into(),
+        feed_id: feed_id.into(),
+        base_version,
+        version,
+        generated_at,
+        records: records as u64,
+        body_sha256: feed::sha256_hex(body),
+        body_bytes: body.len() as u64,
+    };
+    Ok(feed::seal(key, &serde_json::to_vec(&header)?, body))
 }
 
 /// Puts for new or changed records and deletes for vanished ones.
 fn delta_ops(
-    previous: &BTreeMap<String, String>,
-    current: &BTreeMap<String, String>,
+    previous: &Published,
+    current: &Published,
     records: &BTreeMap<String, Record>,
 ) -> Vec<Op> {
     let mut ops: Vec<Op> = current
+        .0
         .iter()
-        .filter(|(key, json)| previous.get(*key) != Some(*json))
+        .filter(|(key, digest)| previous.0.get(*key) != Some(*digest))
         .map(|(key, _)| Op::Put {
             record: records[key].clone(),
         })
         .collect();
     ops.extend(
         previous
+            .0
             .keys()
-            .filter(|key| !current.contains_key(*key))
+            .filter(|key| !current.0.contains_key(*key))
             .filter_map(|key| {
                 let (kind, id) = parse_record_key(key)?;
                 Some(Op::Delete {
@@ -622,20 +736,25 @@ impl Run<'_> {
     }
 
     /// Writes the channel's next version when its records changed (or a
-    /// new lineage starts) and reports whether it did.
+    /// new lineage starts) and reports whether it did. The records are
+    /// dropped once the snapshot is written.
     fn publish(
         &self,
         layout: &Layout<'_>,
         channel: &mut ChannelState,
-        records: &BTreeMap<String, Record>,
+        records: BTreeMap<String, Record>,
     ) -> Result<bool> {
-        let current: BTreeMap<String, String> = records
-            .iter()
-            .map(|(key, record)| Ok((key.clone(), serde_json::to_string(record)?)))
-            .collect::<Result<_>>()?;
+        let current = Published(
+            records
+                .iter()
+                .map(|(key, record)| Ok((key.clone(), Published::digest(record)?)))
+                .collect::<Result<_>>()?,
+        );
         let published_path = self.state.join(layout.published());
-        let previous: BTreeMap<String, String> = read_gzip_json(&published_path)?;
-        let changes = delta_ops(&previous, &current, records);
+        let previous = Published::read(&published_path)?;
+        let changes = delta_ops(&previous, &current, &records);
+        drop(previous);
+        let record_count = records.len();
         // Without the saved manifest an unchanged channel cannot be republished.
         let new_lineage = self.new_lineage
             || channel.feed_id.is_none()
@@ -650,7 +769,7 @@ impl Run<'_> {
             _ => uuid::Uuid::new_v4().to_string(),
         };
 
-        let snapshot = feed::build_data(
+        let snapshot = seal_data(
             self.key,
             Kind::Snapshot,
             layout.channel,
@@ -658,8 +777,10 @@ impl Run<'_> {
             None,
             version,
             self.generated_at,
-            &snapshot_ops(records),
-        );
+            records.len(),
+            &snapshot_body(&records)?,
+        )?;
+        drop(records);
         let snapshot_path = layout.snapshot(version);
         write_atomic(&self.out.join(&snapshot_path), &snapshot)?;
         if !layout.release {
@@ -669,7 +790,7 @@ impl Run<'_> {
             channel.deltas.clear();
         }
         if let Some(base) = base {
-            let delta = feed::build_data(
+            let delta = seal_data(
                 self.key,
                 Kind::Delta,
                 layout.channel,
@@ -677,8 +798,9 @@ impl Run<'_> {
                 Some(base),
                 version,
                 self.generated_at,
-                &changes,
-            );
+                changes.len(),
+                &feed::encode_ops(&changes),
+            )?;
             let path = layout.delta(base, version);
             write_atomic(&self.out.join(&path), &delta)?;
             channel.deltas.push(DeltaRef {
@@ -721,7 +843,7 @@ impl Run<'_> {
         println!(
             "Published {} version {version}: {} records, {} changes, snapshot {} bytes",
             layout.channel,
-            records.len(),
+            record_count,
             changes.len(),
             snapshot.len()
         );
@@ -878,21 +1000,58 @@ async fn gather(args: &BuildArgs, catalog: &catalog::Catalog, full: bool) -> Res
     })
 }
 
-/// Records of every channel's next version: "main" and, unless skipped, the
+/// Affected versions of a Linux channel's packages, from `Gathered::linux`.
+type LinuxEntries<'a> = Vec<(&'a (String, String), &'a Vec<feed::Span>)>;
+
+/// What one channel's records are made from. A channel's records are made
+/// only when it is published and dropped right after: the Linux channels
+/// repeat their CVE records, and all of them at once outgrow the runner.
+enum Plan<'a> {
+    Main {
+        affected: Entries,
+        listed: Vec<feed::Product>,
+        optional: Vec<feed::Product>,
+    },
+    Linux(LinuxEntries<'a>),
+}
+
+impl Plan<'_> {
+    /// Every record of the channel's next version.
+    fn records(self, sources: &CveSources<'_>) -> BTreeMap<String, Record> {
+        match self {
+            Plan::Main {
+                affected,
+                listed,
+                optional,
+            } => channel_records(sources, affected, listed, optional, false),
+            Plan::Linux(entries) => {
+                let (affected, products) = linux_entries(&entries);
+                channel_records(sources, affected, Vec::new(), products, true)
+            }
+        }
+    }
+}
+
+impl<'a> CveSources<'a> {
+    fn of(gathered: &'a Gathered) -> Self {
+        CveSources {
+            index: &gathered.index,
+            extra: &gathered.extra,
+            kev: &gathered.kev,
+            epss: &gathered.epss,
+            nvd: &gathered.nvd,
+        }
+    }
+}
+
+/// Every channel of the next version: "main" and, unless skipped, the
 /// Linux channels, which servers read for the releases they manage.
-fn assemble(
+fn assemble<'a>(
     catalog: &catalog::Catalog,
-    gathered: &Gathered,
+    gathered: &'a Gathered,
     with_linux: bool,
     now: DateTime<Utc>,
-) -> BTreeMap<String, BTreeMap<String, Record>> {
-    let sources = CveSources {
-        index: &gathered.index,
-        extra: &gathered.extra,
-        kev: &gathered.kev,
-        epss: &gathered.epss,
-        nvd: &gathered.nvd,
-    };
+) -> BTreeMap<String, Plan<'a>> {
     let inferred = translate::products(catalog, &gathered.names, &gathered.vendor_products);
     let inferred_keys = inferred.iter().map(|product| product.key.clone()).collect();
     let (mut main, windows) = curated_affected(&gathered.index, &gathered.microsoft);
@@ -928,32 +1087,36 @@ fn assemble(
     let mut channels = BTreeMap::new();
     channels.insert(
         feed::MAIN_CHANNEL.to_string(),
-        channel_records(&sources, main, listed, optional, false),
+        Plan::Main {
+            affected: main,
+            listed,
+            optional,
+        },
     );
     if with_linux {
-        let mut linux = linux_affected(&gathered.linux, &gathered.linux_releases);
+        let mut linux = linux_plans(&gathered.linux, &gathered.linux_releases);
         // Older servers read the legacy channels even when they are empty.
         for channel in feed::LEGACY_LINUX_CHANNELS {
             linux.entry(channel.to_string()).or_default();
         }
-        for (channel, (affected, products)) in linux {
-            channels.insert(
-                channel,
-                channel_records(&sources, affected, Vec::new(), products, true),
-            );
-        }
+        channels.extend(
+            linux
+                .into_iter()
+                .map(|(channel, entries)| (channel, Plan::Linux(entries))),
+        );
     }
     channels
 }
 
-/// Linux entries of the active releases and the products they refer to,
-/// per channel: each release's own and its distribution's legacy channel.
-fn linux_affected(
-    linux: &BTreeMap<(String, String), Vec<feed::Span>>,
+/// Linux entries of the active releases per channel: each release's own
+/// and its distribution's legacy channel.
+fn linux_plans<'a>(
+    linux: &'a BTreeMap<(String, String), Vec<feed::Span>>,
     releases: &BTreeSet<(String, String)>,
-) -> BTreeMap<String, (Entries, Vec<feed::Product>)> {
-    let mut channels: BTreeMap<String, (Entries, Vec<feed::Product>)> = BTreeMap::new();
-    for ((cve, product), spans) in linux {
+) -> BTreeMap<String, LinuxEntries<'a>> {
+    let mut channels: BTreeMap<String, LinuxEntries<'a>> = BTreeMap::new();
+    for (key, spans) in linux {
+        let product = &key.1;
         let Some((distro, release)) = osv::release_of(product) else {
             continue;
         };
@@ -963,33 +1126,40 @@ fn linux_affected(
         let Some((channel, legacy)) = linux_channels(product) else {
             continue;
         };
-        let entry = Affected {
-            cve: cve.clone(),
-            product: product.clone(),
-            fixed: cvelist::fixed_text(spans),
-            scheme: osv::scheme(product),
-            spans: spans.clone(),
-            default_affected: false,
-            fix_url: None,
-        };
         for channel in [channel, legacy.to_string()] {
-            channels
-                .entry(channel)
-                .or_default()
-                .0
-                .insert((cve.clone(), product.clone()), entry.clone());
+            channels.entry(channel).or_default().push((key, spans));
         }
     }
-    for (affected, products) in channels.values_mut() {
-        let mut keys: Vec<&String> = affected.keys().map(|(_, product)| product).collect();
-        keys.sort();
-        keys.dedup();
-        *products = keys
-            .into_iter()
-            .filter_map(|key| osv::feed_product(key))
-            .collect();
-    }
     channels
+}
+
+/// A Linux channel's affected entries and the products they refer to.
+fn linux_entries(
+    entries: &[(&(String, String), &Vec<feed::Span>)],
+) -> (Entries, Vec<feed::Product>) {
+    let affected: Entries = entries
+        .iter()
+        .map(|((cve, product), spans)| {
+            let entry = Affected {
+                cve: cve.clone(),
+                product: product.clone(),
+                fixed: cvelist::fixed_text(spans),
+                scheme: osv::scheme(product),
+                spans: spans.to_vec(),
+                default_affected: false,
+                fix_url: None,
+            };
+            ((cve.clone(), product.clone()), entry)
+        })
+        .collect();
+    let mut keys: Vec<&String> = affected.keys().map(|(_, product)| product).collect();
+    keys.sort();
+    keys.dedup();
+    let products = keys
+        .into_iter()
+        .filter_map(|key| osv::feed_product(key))
+        .collect();
+    (affected, products)
 }
 
 /// Releases the workflow must keep: those holding the listed snapshots and
@@ -1080,17 +1250,18 @@ async fn build(args: BuildArgs) -> Result<()> {
         new_lineage: args.new_lineage,
         keep_deltas: args.keep_deltas,
     };
+    let sources = CveSources::of(&gathered);
     let mut changed = false;
     let mut published = BTreeSet::new();
-    for (name, records) in &channels {
+    for (name, plan) in channels {
         let layout = Layout {
-            channel: name,
+            channel: &name,
             release: run.release_tag.is_some(),
         };
-        let channel = state.channels.entry(name.to_string()).or_default();
-        if run.publish(&layout, channel, records)? {
+        let channel = state.channels.entry(name.clone()).or_default();
+        if run.publish(&layout, channel, plan.records(&sources))? {
             changed = true;
-            published.insert(name.clone());
+            published.insert(name);
         }
     }
     state.catalog_sha256 = Some(catalog_sha256);
@@ -1233,13 +1404,17 @@ mod tests {
                 confidence: feed::Confidence::Curated,
             }),
         );
-        let current: BTreeMap<String, String> = records
-            .iter()
-            .map(|(k, r)| (k.clone(), serde_json::to_string(r).unwrap()))
-            .collect();
-        let mut previous = current.clone();
-        previous.insert("cve:CVE-2".into(), "{}".into());
-        previous.insert("affected:CVE-0|p".into(), "{}".into());
+        let current = Published(
+            records
+                .iter()
+                .map(|(k, r)| (k.clone(), Published::digest(r).unwrap()))
+                .collect(),
+        );
+        let mut previous = Published(current.0.clone());
+        previous.0.insert("cve:CVE-2".into(), Digest::default());
+        previous
+            .0
+            .insert("affected:CVE-0|p".into(), Digest::default());
         let ops = delta_ops(&previous, &current, &records);
         assert_eq!(ops.len(), 2);
         assert!(matches!(&ops[0], Op::Put { record: Record::Cve(c) } if c.id == "CVE-2"));
@@ -1248,14 +1423,48 @@ mod tests {
         );
         assert!(delta_ops(&current, &current, &records).is_empty());
 
-        // Snapshots list products before the records that refer to them.
-        let snapshot = snapshot_ops(&records);
+        // Snapshots list products before the records that refer to them,
+        // written as puts of each record would be.
+        let mut puts: Vec<Op> = records
+            .values()
+            .map(|record| Op::Put {
+                record: record.clone(),
+            })
+            .collect();
+        puts.sort_by_key(|op| match op {
+            Op::Put { record } => order(record.kind()),
+            Op::Delete { .. } => unreachable!(),
+        });
         assert!(matches!(
-            &snapshot[0],
+            &puts[0],
             Op::Put {
                 record: Record::Product(_)
             }
         ));
+        let body = snapshot_body(&records).unwrap();
+        assert_eq!(body, feed::encode_ops(&puts));
+        let snapshot: Vec<Op> = feed::decode_ops(&body).map(Result::unwrap).collect();
+        assert_eq!(snapshot, puts);
+    }
+
+    #[test]
+    fn published_records_are_kept_as_digests_and_older_states_still_read() {
+        let record = cve("CVE-1");
+        let json = serde_json::to_string(&record).unwrap();
+        let digest = Published::digest(&record).unwrap();
+        // States of earlier builds hold each record's JSON.
+        let older: Published =
+            serde_json::from_value(serde_json::json!({ "cve:CVE-1": json })).unwrap();
+        assert_eq!(older.0["cve:CVE-1"], digest);
+        let current = Published(BTreeMap::from([("cve:CVE-1".to_string(), digest)]));
+        let saved = serde_json::to_string(&current).unwrap();
+        assert_eq!(
+            saved,
+            format!(r#"{{"cve:CVE-1":"{}"}}"#, hex::encode(digest))
+        );
+        assert_eq!(serde_json::from_str::<Published>(&saved).unwrap(), current);
+        let records = BTreeMap::from([("cve:CVE-1".to_string(), record)]);
+        assert!(delta_ops(&older, &current, &records).is_empty());
     }
 
     fn chrome_record(fixed: &str) -> String {
