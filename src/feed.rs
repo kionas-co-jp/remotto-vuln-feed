@@ -417,6 +417,13 @@ pub struct Span {
     pub end: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub end_inclusive: bool,
+    /// Only RPM module builds (a release with ".module") fall in the span: a
+    /// module erratum fixes its stream, not the release's own package of the
+    /// same name and version ("perl-Text-ParseWords 3.30-395.el8" is not
+    /// fixed by "3.30-396.module+el8.6.0" of "perl:5.32"). Servers that do
+    /// not know the field apply the span to every build.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub module_builds: bool,
 }
 
 fn inclusive() -> bool {
@@ -429,8 +436,19 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// An RPM built for a module stream: "16.14-1.module+el9.8.0+24360+ff98e86a"
+/// (Red Hat, Rocky Linux) or "16.14-1.module_el9.8.0+266+1e661e97" (AlmaLinux).
+pub fn is_module_build(version: &str) -> bool {
+    version
+        .rsplit_once('-')
+        .is_some_and(|(_, release)| release.contains(".module"))
+}
+
 impl Span {
     pub fn contains(&self, scheme: VersionScheme, version: &str) -> bool {
+        if self.module_builds && !is_module_build(version) {
+            return false;
+        }
         let above =
             self.start
                 .as_deref()
@@ -1617,7 +1635,35 @@ mod tests {
             start_inclusive: true,
             end: end.map(Into::into),
             end_inclusive,
+            module_builds: false,
         }
+    }
+
+    #[test]
+    fn module_spans_hold_module_builds_only() {
+        let mut stream = span(
+            true,
+            Some("0:3.30"),
+            Some("0:3.30-396.module+el8.6.0+878+f93dfff7"),
+            false,
+        );
+        stream.module_builds = true;
+        // The default perl's own build is not part of the "perl:5.32" stream.
+        assert!(!stream.contains(VersionScheme::Rpm, "0:3.30-395.el8"));
+        assert!(stream.contains(VersionScheme::Rpm, "0:3.30-395.module+el8.3.0+620+0e70a3a2"));
+        assert!(stream.contains(VersionScheme::Rpm, "0:3.30-395.module_el8.3.0+620+0e70a3a2"));
+        assert!(!stream.contains(VersionScheme::Rpm, "0:3.30-396.module+el8.6.0+878+f93dfff7"));
+        // Spans without the field, as earlier feeds wrote them, hold every build.
+        let earlier: Span =
+            serde_json::from_str(r#"{"affected":true,"end":"0:3.30-396.module+el8.6.0"}"#).unwrap();
+        assert!(!earlier.module_builds);
+        assert!(earlier.contains(VersionScheme::Rpm, "0:3.30-395.el8"));
+        assert!(serde_json::to_string(&stream)
+            .unwrap()
+            .contains(r#""module_builds":true"#));
+        assert!(!serde_json::to_string(&earlier)
+            .unwrap()
+            .contains("module_builds"));
     }
 
     #[test]

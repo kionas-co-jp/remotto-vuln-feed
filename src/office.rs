@@ -154,6 +154,7 @@ fn spans(release: &Release, channels: &[String]) -> Vec<Span> {
             start_inclusive: true,
             end: Some(build(*major, "*")),
             end_inclusive: true,
+            module_builds: false,
         })
         .collect();
     spans.push(Span {
@@ -162,6 +163,7 @@ fn spans(release: &Release, channels: &[String]) -> Vec<Span> {
         start_inclusive: true,
         end: Some(build(newest, &newest_minor.to_string())),
         end_inclusive: false,
+        module_builds: false,
     });
     spans
 }

@@ -16,6 +16,10 @@ The data is split into channels, each a lineage of its own, so that servers down
 
 Linux releases are not listed by hand. A Debian, Ubuntu, RHEL, AlmaLinux or Rocky Linux release gets a channel while its distribution publishes advisories for it, so a new release appears with its first advisories. A release ends its channel one year after its last advisory: its manifest then leaves the latest release, and Remotto Server reports the release as not covered by the data. Distributions publish new advisories only for the releases they support, while old advisories keep being modified for every release they name, so the publication date of the advisories decides.
 
+Rocky Linux rebuilds Red Hat's packages with the same versions, but its OSV records often name only the source package (`glibc` where Red Hat lists `glibc-common`, `glibc-devel`…), and it issued no erratum for some updates. A Rocky package its own records leave out takes Red Hat's fix when Rocky published the same erratum or the Red Hat erratum is more than 30 days old (Rocky ships the update within days; a newer one may not be installable yet). Module packages are left out, as their releases carry build numbers of their own. Rocky's own fix of a package always wins. The build log reports the count as `Rocky Linux: … package fixes taken from Red Hat errata`.
+
+A module erratum (`postgresql:16`, `perl:5.32`) fixes the builds of its stream only. Its spans carry `module_builds: true`, so that a release's own package of the same name and version (the default perl 5.26's `perl-Text-ParseWords 3.30-395.el8`) is not judged by the stream's fix (`3.30-396.module+el8.6.0…`). Remotto Server versions that do not know the field apply such spans to every build, as before.
+
 Every release holds the manifest of every channel; snapshots and deltas are attached to the release in which they were built.
 
 | File | Contents |

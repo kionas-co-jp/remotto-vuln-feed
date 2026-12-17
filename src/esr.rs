@@ -99,6 +99,7 @@ pub fn apply<'a>(
                 start_inclusive: true,
                 end: Some(format!("{line}.*")),
                 end_inclusive: true,
+                module_builds: false,
             });
         }
         changed += usize::from(!supported.is_empty());
@@ -118,6 +119,7 @@ mod tests {
             start_inclusive: true,
             end: end.map(String::from),
             end_inclusive: end.is_some(),
+            module_builds: false,
         }
     }
 
@@ -173,6 +175,7 @@ mod tests {
                     start_inclusive: true,
                     end: Some("144".into()),
                     end_inclusive: false,
+                    module_builds: false,
                 }],
                 ..entry("CVE-E", vec![])
             },

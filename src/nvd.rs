@@ -195,6 +195,7 @@ fn span(fields: &[String], entry: &CpeMatch) -> Option<Span> {
             start_inclusive: true,
             end: Some(exact),
             end_inclusive: true,
+            module_builds: false,
         });
     }
     let (start, start_inclusive) = match (
@@ -216,6 +217,7 @@ fn span(fields: &[String], entry: &CpeMatch) -> Option<Span> {
         start_inclusive,
         end,
         end_inclusive,
+        module_builds: false,
     };
     (!unbounded(&span)).then_some(span)
 }

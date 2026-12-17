@@ -328,6 +328,7 @@ fn fixed_spans(mut fixes: Vec<String>) -> Vec<Span> {
             start_inclusive: true,
             end: Some(fixed),
             end_inclusive: false,
+            module_builds: false,
         })
         .collect();
     crate::cvelist::branch_ranges(&mut spans);

@@ -85,6 +85,7 @@ fn constraint(expression: &str, affected: bool) -> Option<Span> {
         start_inclusive: true,
         end: None,
         end_inclusive: false,
+        module_builds: false,
     };
     for part in expression
         .split(',')
@@ -143,6 +144,7 @@ fn span(entry: &Value) -> Option<Span> {
         start_inclusive: true,
         end,
         end_inclusive,
+        module_builds: false,
     })
 }
 
@@ -248,6 +250,7 @@ fn latest_per_line(entry: &Value) -> Option<Vec<Span>> {
                 start_inclusive: true,
                 end: Some(value.to_string()),
                 end_inclusive: true,
+                module_builds: false,
             });
         }
     }

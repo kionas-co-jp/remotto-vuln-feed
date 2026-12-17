@@ -928,6 +928,17 @@ async fn gather(args: &BuildArgs, catalog: &catalog::Catalog, full: bool) -> Res
         }
         let indexes: Vec<&osv::Index> = indexes.iter().collect();
         linux = osv::merge(&indexes);
+        let index_of = |directory: &str| {
+            osv::SOURCES
+                .iter()
+                .position(|source| source.directory == directory)
+                .map(|position| indexes[position])
+        };
+        if let (Some(rhel), Some(rocky)) = (index_of("Red Hat"), index_of("Rocky Linux")) {
+            let since = Utc::now() - chrono::Duration::days(osv::ROCKY_FILL_IN_DAYS);
+            let filled = osv::rocky_fill_in(&mut linux, rhel, rocky, since);
+            eprintln!("Rocky Linux: {filled} package fixes taken from Red Hat errata");
+        }
         linux_releases = osv::active_releases(
             &indexes,
             Utc::now() - chrono::Duration::days(ACTIVE_RELEASE_DAYS),

@@ -311,6 +311,7 @@ fn span(start: Option<String>, end: Option<String>, end_inclusive: bool) -> Span
         start_inclusive: true,
         end,
         end_inclusive,
+        module_builds: false,
     }
 }
 
@@ -591,7 +592,9 @@ impl Fixes {
 
     /// Each module line is affected from its first version up to its fix
     /// and fixed from there to the next line, whatever other errata say
-    /// about versions around it.
+    /// about versions around it. Both spans hold module builds only: the
+    /// release's own package of the same name ("perl-Data-Dumper 2.167" of
+    /// the default perl 5.26) is not part of the stream the erratum fixed.
     fn spans(self) -> Vec<Span> {
         let mut spans = self.spans;
         for (line, fixed) in self.lines {
@@ -602,6 +605,7 @@ impl Fixes {
                 start_inclusive: true,
                 end: Some(fixed.clone()),
                 end_inclusive: false,
+                module_builds: true,
             });
             if let Some(next) = next_line(&line) {
                 spans.push(Span {
@@ -610,6 +614,7 @@ impl Fixes {
                     start_inclusive: true,
                     end: Some(format!("{epoch}{next}")),
                     end_inclusive: false,
+                    module_builds: true,
                 });
             }
         }
@@ -646,6 +651,86 @@ pub fn merge(indexes: &[&Index]) -> BTreeMap<(String, String), Vec<Span>> {
     best.into_iter()
         .map(|(key, (_, fixes))| (key, fixes.spans()))
         .collect()
+}
+
+/// Red Hat errata older than this that Rocky Linux published no advisory
+/// for still stand for Rocky: it rebuilds every update within days.
+pub const ROCKY_FILL_IN_DAYS: i64 = 30;
+
+/// Red Hat's fixes for Rocky Linux packages its own records leave out.
+///
+/// Rocky rebuilds Red Hat's packages with the same versions, but its OSV
+/// records often name only the source package ("glibc" where Red Hat lists
+/// glibc-common, glibc-devel... 215 packages), and it never issued some
+/// errata at all. A package missing from Rocky's records is matched with
+/// Red Hat's fix when Rocky published the same erratum, or when the erratum
+/// is older than `since` (Rocky has shipped the update by then; a newer one
+/// may still be in its build queue, and a device cannot install it yet).
+/// Module packages are left out: their release carries a build number of
+/// its own ("+1734+" at Rocky, "+21317+" at Red Hat) and is not comparable.
+/// Adds them to `linux` (from `merge`), where Rocky's own fix of a
+/// (CVE, package) always stays; returns how many were added.
+pub fn rocky_fill_in(
+    linux: &mut BTreeMap<(String, String), Vec<Span>>,
+    rhel: &Index,
+    rocky: &Index,
+    since: DateTime<Utc>,
+) -> usize {
+    let published: BTreeSet<&str> = rocky
+        .records
+        .keys()
+        .filter_map(|id| id.strip_prefix("RLSA-"))
+        .collect();
+    let releases: BTreeSet<&str> = rocky
+        .records
+        .values()
+        .flatten()
+        .filter_map(|entry| release_of(&entry.product).map(|(_, release)| release))
+        .collect();
+    let mut index = Index::default();
+    for (id, entries) in &rhel.records {
+        let Some(number) = id.strip_prefix("RHSA-") else {
+            continue;
+        };
+        let old = rhel
+            .published
+            .get(id)
+            .and_then(|published| DateTime::parse_from_rfc3339(published).ok())
+            .is_some_and(|published| published < since);
+        if !published.contains(number) && !old {
+            continue;
+        }
+        let entries: Vec<Entry> = entries
+            .iter()
+            .filter(|entry| {
+                !entry.spans.iter().any(|span| {
+                    [&span.start, &span.end]
+                        .into_iter()
+                        .flatten()
+                        .any(|version| feed::is_module_build(version))
+                })
+            })
+            .filter_map(|entry| {
+                let (_, rest) = entry.product.strip_prefix("rpm:rhel:")?.split_once(':')?;
+                let (_, release) = release_of(&entry.product)?;
+                releases.contains(release).then(|| Entry {
+                    product: format!("rpm:rocky:{release}:{rest}"),
+                    ..entry.clone()
+                })
+            })
+            .collect();
+        if !entries.is_empty() {
+            index.records.insert(id.clone(), entries);
+        }
+    }
+    let mut added = 0;
+    for (key, spans) in merge(&[&index]) {
+        if let std::collections::btree_map::Entry::Vacant(vacant) = linux.entry(key) {
+            vacant.insert(spans);
+            added += 1;
+        }
+    }
+    added
 }
 
 /// Source packages of Debian's signed kernel images. An installed
@@ -1059,6 +1144,164 @@ mod tests {
             None
         );
         assert_eq!(next_line("10.11").as_deref(), Some("10.12"));
+    }
+
+    #[test]
+    fn module_fixes_leave_the_releases_own_package_alone() {
+        let record = serde_json::json!({"id": "RHSA-1",
+            "summary": "Important: perl:5.32 security update", "upstream": ["CVE-1"],
+            "affected": [
+                {"package": {"name": "perl-interpreter", "ecosystem": "Red Hat:enterprise_linux:8::appstream"},
+                 "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"},
+                    {"fixed": "4:5.32.1-472.module+el8.10.0+22543+08e2c3cb"}]}]},
+                {"package": {"name": "perl-Text-ParseWords", "ecosystem": "Red Hat:enterprise_linux:8::appstream"},
+                 "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"},
+                    {"fixed": "0:3.30-396.module+el8.6.0+878+f93dfff7"}]}]}]});
+        let mut index = Index::default();
+        apply(
+            &mut index,
+            parse_record(record.to_string().as_bytes()).unwrap(),
+        );
+        let merged = merge(&[&index]);
+        let spans =
+            |package: &str| &merged[&("CVE-1".to_string(), format!("rpm:rhel:8:{package}"))];
+        for (package, version, expected) in [
+            // The default perl 5.26 builds are not the "perl:5.32" stream,
+            // even with the same version and an older release.
+            ("perl-Text-ParseWords", "0:3.30-395.el8", false),
+            ("perl-interpreter", "4:5.26.3-422.el8", false),
+            // Builds of the stream are judged as before.
+            (
+                "perl-Text-ParseWords",
+                "0:3.30-395.module+el8.3.0+620+0e70a3a2",
+                true,
+            ),
+            (
+                "perl-Text-ParseWords",
+                "0:3.30-396.module+el8.6.0+878+f93dfff7",
+                false,
+            ),
+            (
+                "perl-interpreter",
+                "4:5.32.1-471.module+el8.10.0+20000+1a2b3c4d",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                affects(spans(package), version),
+                Some(expected),
+                "{package} {version}"
+            );
+        }
+        assert!(spans("perl-Text-ParseWords")
+            .iter()
+            .all(|span| span.module_builds));
+        assert!(crate::feed::is_module_build(
+            "16.14-1.module_el9.8.0+266+1e661e97"
+        ));
+        assert!(!crate::feed::is_module_build("0:3.30-395.el8"));
+    }
+
+    #[test]
+    fn rocky_takes_red_hats_fixes_for_packages_its_records_leave_out() {
+        let record = |id: &str, published: &str, ecosystem: &str, packages: &[(&str, &str)]| {
+            let affected: Vec<serde_json::Value> = packages
+                .iter()
+                .map(|(name, fixed)| {
+                    serde_json::json!({"package": {"name": name, "ecosystem": ecosystem},
+                        "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": fixed}]}]})
+                })
+                .collect();
+            let cve = format!("CVE-{}", id.split_once('-').unwrap().1.replace(':', "-"));
+            let json = serde_json::json!({"id": id, "published": published,
+                "summary": "Important: security update", "upstream": [cve], "affected": affected});
+            parse_record(json.to_string().as_bytes()).unwrap()
+        };
+        let red_hat = "Red Hat:enterprise_linux:9::baseos";
+        let mut rhel = Index::default();
+        let mut rocky = Index::default();
+        for parsed in [
+            // Rocky published it, naming the source package only.
+            record(
+                "RHSA-2026:1",
+                "2026-12-10T00:00:00Z",
+                red_hat,
+                &[
+                    ("glibc", "0:2.34-274.el9_8"),
+                    ("glibc-common", "0:2.34-274.el9_8"),
+                ],
+            ),
+            // Too new: Rocky may still be building it.
+            record(
+                "RHSA-2026:2",
+                "2026-12-15T00:00:00Z",
+                red_hat,
+                &[("kernel-core", "0:5.14.0-742.el9")],
+            ),
+            // Old: Rocky shipped the update without an erratum.
+            record(
+                "RHSA-2024:3",
+                "2024-03-26T00:00:00Z",
+                red_hat,
+                &[("expat", "0:2.5.0-1.el9_3.1")],
+            ),
+            // Module builds carry build numbers of their own.
+            record(
+                "RHSA-2024:4",
+                "2024-03-26T00:00:00Z",
+                "Red Hat:enterprise_linux:9::appstream",
+                &[("postgresql", "0:15.6-1.module+el9.3.0+21287+d0eecfe6")],
+            ),
+            // A release Rocky does not have.
+            record(
+                "RHSA-2024:5",
+                "2024-03-26T00:00:00Z",
+                "Red Hat:enterprise_linux:7::server",
+                &[("expat", "0:2.1.0-15.el7_9")],
+            ),
+        ] {
+            apply(&mut rhel, parsed);
+        }
+        apply(
+            &mut rocky,
+            record(
+                "RLSA-2026:1",
+                "2026-12-11T00:00:00Z",
+                "Rocky Linux:9",
+                &[("glibc", "0:2.34-274.el9_8.rocky")],
+            ),
+        );
+        let mut linux = merge(&[&rhel, &rocky]);
+        let since = DateTime::parse_from_rfc3339("2026-11-17T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        assert_eq!(rocky_fill_in(&mut linux, &rhel, &rocky, since), 2);
+        let fix = |cve: &str, product: &str| {
+            linux
+                .get(&(cve.to_string(), product.to_string()))
+                .map(|spans| spans[0].end.clone().unwrap())
+        };
+        // Rocky's own fix stays; the subpackage it left out is added.
+        assert_eq!(
+            fix("CVE-2026-1", "rpm:rocky:9:glibc").as_deref(),
+            Some("0:2.34-274.el9_8.rocky")
+        );
+        assert_eq!(
+            fix("CVE-2026-1", "rpm:rocky:9:glibc-common").as_deref(),
+            Some("0:2.34-274.el9_8")
+        );
+        assert_eq!(
+            fix("CVE-2024-3", "rpm:rocky:9:expat").as_deref(),
+            Some("0:2.5.0-1.el9_3.1")
+        );
+        assert_eq!(fix("CVE-2026-2", "rpm:rocky:9:kernel-core"), None);
+        assert_eq!(fix("CVE-2024-4", "rpm:rocky:9:postgresql"), None);
+        assert_eq!(fix("CVE-2024-5", "rpm:rocky:7:expat"), None);
+        // Red Hat's own products are untouched.
+        assert_eq!(
+            fix("CVE-2026-2", "rpm:rhel:9:kernel-core").as_deref(),
+            Some("0:5.14.0-742.el9")
+        );
     }
 
     #[test]
