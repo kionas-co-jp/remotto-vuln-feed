@@ -477,6 +477,44 @@ enum Token {
     Any,
 }
 
+/// Words that tell the build of a version apart and not its age: the
+/// architecture ("7.11 x64", "3.0.20 (64-bit)") and the name of a final
+/// release ("5.3.20.RELEASE"). They are left out of the comparison.
+const NEUTRAL_WORDS: &[&str] = &[
+    "x64", "x86", "amd64", "arm64", "aarch64", "win32", "win64", "32bit", "64bit", "release",
+    "final", "ga", "stable",
+];
+
+/// The parts of a version between its separators, without `NEUTRAL_WORDS`
+/// and the two-part spellings of an architecture ("64-bit", "x86_64").
+fn version_words(version: &str) -> Vec<&str> {
+    let words: Vec<&str> = version
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '*')
+        .filter(|word| !word.is_empty())
+        .collect();
+    let pair = |index: usize| {
+        let (Some(first), Some(second)) = (words.get(index), words.get(index + 1)) else {
+            return false;
+        };
+        (matches!(*first, "32" | "64") && second.eq_ignore_ascii_case("bit"))
+            || (first.eq_ignore_ascii_case("x86") && *second == "64")
+    };
+    let kept: Vec<&str> = (0..words.len())
+        .filter(|&index| {
+            let neutral = NEUTRAL_WORDS
+                .iter()
+                .any(|word| words[index].eq_ignore_ascii_case(word));
+            !(neutral || pair(index) || (index > 0 && pair(index - 1)))
+        })
+        .map(|index| words[index])
+        .collect();
+    if kept.is_empty() {
+        words
+    } else {
+        kept
+    }
+}
+
 fn tokens(version: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -496,11 +534,13 @@ fn tokens(version: &str) -> Vec<Token> {
         }
         current.clear();
     };
-    for c in version.trim().chars() {
-        if c == '*' {
-            flush(&mut current, &mut tokens);
-            tokens.push(Token::Any);
-        } else if c.is_ascii_alphanumeric() {
+    for word in version_words(version) {
+        for c in word.chars() {
+            if c == '*' {
+                flush(&mut current, &mut tokens);
+                tokens.push(Token::Any);
+                continue;
+            }
             let switching = current
                 .chars()
                 .last()
@@ -509,50 +549,93 @@ fn tokens(version: &str) -> Vec<Token> {
                 flush(&mut current, &mut tokens);
             }
             current.push(c);
-        } else {
-            flush(&mut current, &mut tokens);
         }
+        flush(&mut current, &mut tokens);
     }
-    flush(&mut current, &mut tokens);
+    // A label before the first number is not part of the version: AnyDesk
+    // reports "ad 8.0.9", and it would sort below every numbered version.
+    // A pre-release label stays: "beta 2.0" is not the release "2.0".
+    let labels = tokens
+        .iter()
+        .take_while(|token| {
+            matches!(token, Token::Text(word) if !PRE_RELEASE_WORDS.contains(&word.as_str()))
+        })
+        .count();
+    if labels < tokens.len() {
+        tokens.drain(..labels);
+    }
     tokens
 }
 
-fn compare_token(left: &Token, right: &Token) -> Ordering {
-    match (left, right) {
-        (Token::Any, Token::Any) => Ordering::Equal,
-        (Token::Any, _) => Ordering::Greater,
-        (_, Token::Any) => Ordering::Less,
-        (Token::Number(a), Token::Number(b)) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
-        (Token::Text(a), Token::Text(b)) => a.cmp(b),
-        (Token::Number(_), Token::Text(_)) => Ordering::Greater,
-        (Token::Text(_), Token::Number(_)) => Ordering::Less,
+/// Labels of builds made before the release they are attached to.
+const PRE_RELEASE_WORDS: &[&str] = &[
+    "alpha",
+    "beta",
+    "rc",
+    "pre",
+    "preview",
+    "dev",
+    "snapshot",
+    "nightly",
+    "canary",
+    "insider",
+    "milestone",
+    "ea",
+    "eap",
+    "ctp",
+    "test",
+];
+
+/// Whether the label at `index` marks a pre-release ("2.0-beta", "3.13.0a2",
+/// "6.0-M1") and not a later build of the release: OpenSSL's "1.1.1w",
+/// OpenSSH's "9.6p1" and Git's "2.45.1.windows.1" follow "1.1.1", "9.6" and
+/// "2.45.1". The short forms count only when numbered.
+fn is_pre_release(tokens: &[Token], index: usize) -> bool {
+    let Some(Token::Text(word)) = tokens.get(index) else {
+        return false;
+    };
+    PRE_RELEASE_WORDS.contains(&word.as_str())
+        || (matches!(word.as_str(), "a" | "b" | "c" | "m")
+            && matches!(tokens.get(index + 1), Some(Token::Number(_))))
+}
+
+/// Where the part at `index` sorts among the parts other versions have
+/// there. A version that ends earlier continues with zeros ("1.0" is
+/// "1.0.0"), so a missing part and a zero rank alike: a pre-release label
+/// sorts below them ("2.0-beta" < "2.0" == "2.0.0"), any other label above
+/// them and below the next number ("1.1.1" == "1.1.1.0" < "1.1.1w" <
+/// "1.1.1.1"), and `*` above everything. One rank per part keeps the order
+/// the same whichever way a version is spelled.
+fn rank(tokens: &[Token], index: usize) -> u8 {
+    match tokens.get(index) {
+        Some(Token::Any) => 4,
+        Some(Token::Number(digits)) if digits != "0" => 3,
+        Some(Token::Text(_)) if !is_pre_release(tokens, index) => 2,
+        Some(Token::Number(_)) | None => 1,
+        Some(Token::Text(_)) => 0,
     }
 }
 
 /// Dotted, mixed-format version order: "1.10" > "1.9", "1.0" == "1.0.0",
-/// a trailing label is a pre-release ("2.0-beta" < "2.0") and `*` is maximal.
+/// a pre-release label sorts below the release ("2.0-beta" < "2.0"), any
+/// other label above it ("1.1.1w" > "1.1.1") and `*` is maximal.
 pub fn compare_versions(left: &str, right: &str) -> Ordering {
     let (left, right) = (tokens(left), tokens(right));
     for index in 0..left.len().max(right.len()) {
-        let ordering = match (left.get(index), right.get(index)) {
-            (Some(a), Some(b)) => compare_token(a, b),
-            (Some(rest), None) => trailing(rest),
-            (None, Some(rest)) => trailing(rest).reverse(),
-            (None, None) => Ordering::Equal,
-        };
+        let ordering = rank(&left, index).cmp(&rank(&right, index)).then_with(|| {
+            match (left.get(index), right.get(index)) {
+                (Some(Token::Number(a)), Some(Token::Number(b))) => {
+                    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+                }
+                (Some(Token::Text(a)), Some(Token::Text(b))) => a.cmp(b),
+                _ => Ordering::Equal,
+            }
+        });
         if ordering != Ordering::Equal {
             return ordering;
         }
     }
     Ordering::Equal
-}
-
-fn trailing(token: &Token) -> Ordering {
-    match token {
-        Token::Number(digits) if digits == "0" => Ordering::Equal,
-        Token::Number(_) | Token::Any => Ordering::Greater,
-        Token::Text(_) => Ordering::Less,
-    }
 }
 
 /// Splits "epoch:rest" with a numeric epoch; no epoch is 0.
@@ -795,9 +878,8 @@ pub struct Observation {
 }
 
 pub fn endpoint_platform(os_version: &str) -> Option<Platform> {
-    let os = os_version.trim().to_ascii_lowercase();
-    let os = os.strip_prefix("microsoft ").unwrap_or(&os);
-    if os.starts_with("windows") {
+    let os = os_name(os_version);
+    if os.starts_with("windows") || is_hyperconverged_windows(&os) {
         Some(Platform::Windows)
     } else if ["macos", "mac os x", "os x"]
         .iter()
@@ -809,6 +891,32 @@ pub fn endpoint_platform(os_version: &str) -> Option<Platform> {
     } else {
         Some(Platform::Linux)
     }
+}
+
+/// Windows editions sold under another name. They are built and updated as
+/// server releases of Windows.
+const HYPERCONVERGED_WINDOWS: [&str; 2] = ["azure stack hci", "azure local"];
+
+/// The reported operating system in lower case, without the vendor.
+fn os_name(os_version: &str) -> String {
+    let os = os_version.trim().to_ascii_lowercase();
+    match os.strip_prefix("microsoft ") {
+        Some(rest) => rest.to_owned(),
+        None => os,
+    }
+}
+
+fn is_hyperconverged_windows(os_name: &str) -> bool {
+    HYPERCONVERGED_WINDOWS
+        .iter()
+        .any(|product| os_name.starts_with(product))
+}
+
+/// Whether a Windows device reports a server edition, which has its own
+/// products in the data.
+pub fn is_windows_server(os_version: &str) -> bool {
+    let os = os_name(os_version);
+    os.contains("server") || is_hyperconverged_windows(&os)
 }
 
 /// Marketing version of a macOS report such as "macOS 15.5 Sequoia".
@@ -1013,7 +1121,7 @@ impl Matcher {
     fn observe(&self, endpoint: &Endpoint<'_>, platform: Platform) -> Vec<(String, String)> {
         match self {
             Matcher::Windows { server, build } if platform == Platform::Windows => {
-                let reported_server = endpoint.os_version.to_ascii_lowercase().contains("server");
+                let reported_server = is_windows_server(endpoint.os_version);
                 let reported_build = endpoint.os_build.trim();
                 // Without the update revision the patch level is unknown.
                 let known = reported_build.split_once('.').is_some_and(|(major, ubr)| {
@@ -1366,7 +1474,8 @@ pub fn priority(cve: &CveRecord) -> i16 {
     }
     let severity = primary_score(&cve.scores).map(severity);
     let serious = severity.is_none_or(|severity| severity >= Severity::High);
-    if serious && (cve.epss.is_some_and(|epss| epss >= 0.1) || exploitation == Some("poc")) {
+    if serious && (cve.epss.is_some_and(|epss| epss >= EPSS_LIKELY) || exploitation == Some("poc"))
+    {
         return 2;
     }
     if severity.is_some_and(|severity| severity >= Severity::High) {
@@ -1376,14 +1485,25 @@ pub fn priority(cve: &CveRecord) -> i16 {
     }
 }
 
-/// One significant digit, e.g. 0.0437 -> 0.04 and 0.37 -> 0.4.
+/// EPSS from which exploitation counts as likely (`priority`).
+pub const EPSS_LIKELY: f32 = 0.1;
+
+/// One significant digit, e.g. 0.0437 -> 0.04 and 0.37 -> 0.4. A score
+/// below `EPSS_LIKELY` is never rounded up to it: 0.097 is 0.09, so that the
+/// stored value says on which side of the threshold the score is.
 pub fn quantize_epss(value: f32) -> Option<f32> {
     if !value.is_finite() || value <= 0.0 {
         return None;
     }
+    let below_likely = value < EPSS_LIKELY;
     let value = value.min(1.0) as f64;
     let magnitude = 10f64.powi(value.log10().floor() as i32);
     let rounded = (value / magnitude).round() * magnitude;
+    let rounded = if below_likely && rounded as f32 >= EPSS_LIKELY {
+        (value / magnitude).floor() * magnitude
+    } else {
+        rounded
+    };
     // Print-stable: "0.04", not "0.039999999".
     format!("{:.6}", rounded.min(1.0)).parse().ok()
 }
@@ -1503,8 +1623,34 @@ pub fn encode_ops(ops: &[Op]) -> Vec<u8> {
     encoder.finish().expect("in-memory gzip")
 }
 
-/// Streams operations without inflating the whole body into memory.
+/// Whether an operation that did not parse is of a record kind this build
+/// does not know. Kinds added to the format later are for newer servers, and
+/// an older one skips them instead of refusing the whole file; a known kind
+/// that does not parse is still an error.
+fn is_unknown_kind(line: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Envelope {
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        record: Option<Box<Envelope>>,
+    }
+    let Ok(op) = serde_json::from_slice::<Envelope>(line) else {
+        return false;
+    };
+    let kind = op.record.and_then(|record| record.kind).or(op.kind);
+    kind.is_some_and(|kind| !["cve", "product", "affected"].contains(&kind.as_str()))
+}
+
+/// Streams operations without inflating the whole body into memory. Records
+/// of a kind this build does not know are left out (`decode_records`).
 pub fn decode_ops(body: &[u8]) -> impl Iterator<Item = Result<Op, FeedError>> + '_ {
+    decode_records(body).filter_map(Result::transpose)
+}
+
+/// Every record of a body, which is what a header's `records` counts; None
+/// for one of a kind added after this build, which is not applied.
+pub fn decode_records(body: &[u8]) -> impl Iterator<Item = Result<Option<Op>, FeedError>> + '_ {
     let mut reader = BufReader::new(flate2::read::GzDecoder::new(body));
     let mut line = Vec::new();
     std::iter::from_fn(move || loop {
@@ -1519,11 +1665,11 @@ pub fn decode_ops(body: &[u8]) -> impl Iterator<Item = Result<Op, FeedError>> + 
                 return Some(Err(error("Feed record is too large")))
             }
             Ok(_) if line.iter().all(u8::is_ascii_whitespace) => continue,
-            Ok(_) => {
-                return Some(
-                    serde_json::from_slice(&line).map_err(|_| error("Invalid feed record")),
-                )
-            }
+            Ok(_) => match serde_json::from_slice(&line) {
+                Ok(op) => return Some(Ok(Some(op))),
+                Err(_) if is_unknown_kind(&line) => return Some(Ok(None)),
+                Err(_) => return Some(Err(error("Invalid feed record"))),
+            },
             Err(_) => return Some(Err(error("Feed file is corrupted"))),
         }
     })
@@ -1681,9 +1827,141 @@ mod tests {
             ("007", "7", Equal),
             ("24.08", "24.8", Equal),
             ("99999999999999999999999", "9", Greater),
+            // Later builds of a release carry a letter or a word.
+            ("1.1.1w", "1.1.1", Greater),
+            ("1.1.1w", "1.1.1x", Less),
+            ("1.1.1w", "1.1.2", Less),
+            ("0.9.8zh", "0.9.8", Greater),
+            ("9.6p1", "9.6", Greater),
+            ("2.45.1.windows.1", "2.45.1", Greater),
+            ("115.9.0esr", "115.9.0", Greater),
+            // Pre-releases stay below it; "a" and "b" only when numbered.
+            ("2.0-rc1", "2.0", Less),
+            ("3.13.0a2", "3.13.0", Less),
+            ("3.13.0b1", "3.13.0a2", Greater),
+            ("6.0-M1", "6.0", Less),
+            ("2.0-rc1", "2.0-beta2", Greater),
+            ("2.0-beta", "2.0p1", Less),
+            ("1.0.2a", "1.0.2", Greater),
+            // A label before the version is not part of it.
+            ("ad 8.0.9", "8.0.9", Equal),
+            ("ad 8.0.9", "8.0.14", Less),
+            ("v2.3", "2.3", Equal),
+            ("beta", "1.0", Less),
+            // The architecture and "release" say nothing about the age.
+            ("7.11 x64", "7.11", Equal),
+            ("3.0.20 (64-bit)", "3.0.20", Equal),
+            ("1.2.3-x86_64", "1.2.3", Equal),
+            ("5.3.20.RELEASE", "5.3.20", Equal),
+            ("7.11 x64", "7.12", Less),
+            ("64", "63", Greater),
+            // But a pre-release label there is.
+            ("beta 2.0", "2.0", Less),
+            // The same whichever way the release is spelled.
+            ("1.1.1w", "1.1.1.0", Greater),
+            ("9.6p1", "9.6.0", Greater),
+            ("1.1.1w", "1.1.1.1", Less),
+            ("2.0-beta", "2.0.0", Less),
         ] {
             assert_eq!(compare_versions(left, right), expected, "{left} vs {right}");
+            assert_eq!(
+                compare_versions(right, left),
+                expected.reverse(),
+                "{right} vs {left}"
+            );
         }
+    }
+
+    #[test]
+    fn version_order_does_not_depend_on_the_spelling() {
+        use Ordering::*;
+        let versions = [
+            "1.1.1",
+            "1.1.1.0",
+            "1.1.1w",
+            "1.1.1.0.1",
+            "1.1.1.1",
+            "1.1.1-rc1",
+            "1.1.1-beta",
+            "1.1.1a",
+            "1.1.1a2",
+            "1.1.*",
+            "1.1",
+            "1.1.0",
+            "1.1p1",
+            "9.6",
+            "9.6.0",
+            "9.6p1",
+            "9.6.0p1",
+            "ad 9.6",
+            "beta 9.6",
+            "v9.6.1",
+            "2.45.1.windows.1",
+            "2.45.1.0",
+        ];
+        for a in versions {
+            assert_eq!(compare_versions(a, a), Equal, "{a}");
+            for b in versions {
+                let ab = compare_versions(a, b);
+                for c in versions {
+                    let bc = compare_versions(b, c);
+                    // a <= b and b <= c give a <= c, strictly unless both are equal.
+                    if ab != Greater && bc != Greater {
+                        let expected = if ab == Equal && bc == Equal {
+                            Equal
+                        } else {
+                            Less
+                        };
+                        assert_eq!(compare_versions(a, c), expected, "{a}, {b}, {c}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn record_kinds_added_later_are_skipped() {
+        let lines = [
+            r#"{"op":"put","record":{"kind":"advisory","id":"A-1","text":"new"}}"#,
+            r#"{"op":"delete","kind":"advisory","id":"A-0"}"#,
+            r#"{"op":"delete","kind":"cve","id":"CVE-1"}"#,
+        ];
+        let gzip = |text: String| {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(text.as_bytes()).unwrap();
+            encoder.finish().unwrap()
+        };
+        let body = gzip(lines.join("\n"));
+        let ops: Vec<Op> = decode_ops(&body).collect::<Result<_, _>>().unwrap();
+        assert_eq!(
+            ops,
+            vec![Op::Delete {
+                kind: RecordKind::Cve,
+                id: "CVE-1".into()
+            }]
+        );
+        // They still count as records of the file.
+        assert_eq!(decode_records(&body).count(), 3);
+        // A known kind that does not parse is an error, as before.
+        let broken = gzip(r#"{"op":"put","record":{"kind":"cve","id":7}}"#.to_string());
+        assert!(decode_ops(&broken).next().unwrap().is_err());
+        assert!(decode_ops(&gzip("not json".into()))
+            .next()
+            .unwrap()
+            .is_err());
+    }
+
+    #[test]
+    fn epss_is_never_rounded_up_to_the_likely_threshold() {
+        assert_eq!(quantize_epss(0.0437), Some(0.04));
+        assert_eq!(quantize_epss(0.37), Some(0.4));
+        assert_eq!(quantize_epss(0.097), Some(0.09));
+        assert_eq!(quantize_epss(0.09999), Some(0.09));
+        assert_eq!(quantize_epss(0.1), Some(0.1));
+        assert_eq!(quantize_epss(0.104), Some(0.1));
+        assert_eq!(quantize_epss(0.0096), Some(0.01));
+        assert_eq!(quantize_epss(0.0), None);
     }
 
     #[test]
@@ -2295,6 +2573,22 @@ mod tests {
             observe(&products(), &server)[0].product,
             "windows-server-26100"
         );
+
+        // Azure Local is a server release of Windows under another name.
+        let hyperconverged = Endpoint {
+            os_version: "Azure Stack HCI",
+            os_build: "26100.6899",
+            software: vec![],
+        };
+        assert_eq!(
+            observe(&products(), &hyperconverged)[0].product,
+            "windows-server-26100"
+        );
+        assert_eq!(
+            endpoint_platform("Microsoft Azure Local"),
+            Some(Platform::Windows)
+        );
+        assert_eq!(endpoint_platform("Azure Linux 3.0"), Some(Platform::Linux));
 
         // A build without the update revision cannot be judged.
         let unknown = Endpoint {

@@ -38,7 +38,7 @@ const EMBEDDED_PUBLIC_KEY: &str = include_str!("../vuln_feed_public_key.pem");
 /// Bump when records are read differently: the saved indexes hold what an
 /// earlier build parsed, and are rebuilt from scratch like after a catalog
 /// change.
-const PARSER_REVISION: u32 = 2;
+const PARSER_REVISION: u32 = 3;
 const KEY_BITS: usize = 3072;
 
 #[derive(Parser)]
@@ -101,8 +101,8 @@ struct BuildArgs {
     /// Skip the Linux channels
     #[arg(long)]
     no_linux: bool,
-    /// Monthly MSRC releases read
-    #[arg(long, default_value_t = 24)]
+    /// Monthly MSRC releases read: Edge's Chromium fixes come from these alone
+    #[arg(long, default_value_t = 48)]
     msrc_months: u32,
     /// Use cached downloads only
     #[arg(long)]
@@ -113,6 +113,11 @@ struct BuildArgs {
     /// Start a new lineage; servers then download the snapshot
     #[arg(long)]
     new_lineage: bool,
+    /// Publish although a source or a channel lost a large share of its
+    /// records (see MAX_SHRINK_PERCENT): the loss is real, not a failed
+    /// download
+    #[arg(long)]
+    allow_shrink: bool,
     /// Publish as GitHub Releases tagged PREFIX + version (e.g. "feed-"):
     /// files go flat into --out and the manifest points into the releases
     #[arg(long, value_parser = parse_tag_prefix)]
@@ -436,10 +441,9 @@ fn curated_affected(
             windows.insert(product.key.clone(), product.clone());
         }
     }
-    // Microsoft's own fix builds are more precise for the products it covers.
-    for entry in microsoft {
-        affected.insert((entry.cve.clone(), entry.product.clone()), entry.clone());
-    }
+    // Microsoft's own fix builds are more precise for the products it covers;
+    // for Windows releases it adds the hotpatch builds.
+    sources::merge(&mut affected, microsoft);
     (affected, windows.into_values().collect())
 }
 
@@ -467,14 +471,50 @@ fn add_inferred_cna(
     }
 }
 
-/// NVD ranges for CVE and product pairs no CNA or ADP described: on the
-/// curated product claiming the CPE name, else on its inferred product.
+/// The spans of NVD's that are added to an entry a CNA or ADP gave.
+///
+/// - Every one where the entry names only single versions
+///   (`cvelist::points_only`): the version a researcher tested ("7-Zip
+///   24.08"), where NVD gives the range ("below 24.09").
+/// - Every one for a product whose CNA describes one release track only
+///   (`Entry::add_nvd_ranges`): Adobe lists the classic track of Acrobat
+///   Reader ("up to 20.005.30514") and NVD the continuous one ("15.007.20033
+///   up to 23.006.20320").
+///
+/// Other entries are the vendor's own ranges and stay as they are. Oracle's
+/// notation (`Listing::LatestPerLine`) is not compared with NVD's at all.
+fn nvd_additions(
+    entry: &Affected,
+    curated: Option<&catalog::Entry>,
+    spans: &[feed::Span],
+) -> Vec<feed::Span> {
+    if entry.scheme != feed::VersionScheme::Generic
+        || curated.is_some_and(|product| product.versions != catalog::Listing::Ranges)
+    {
+        return Vec::new();
+    }
+    let always = curated.is_some_and(|product| product.add_nvd_ranges);
+    if always || cvelist::points_only(&entry.spans, entry.default_affected) {
+        spans.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+/// NVD ranges for CVE and product pairs no CNA or ADP described, and for
+/// those a CNA described too narrowly (`nvd_additions`): on the curated
+/// product claiming the CPE name, else on its inferred product.
 fn add_nvd(
     affected: &mut Entries,
     catalog: &catalog::Catalog,
     nvd: &nvd::Index,
     inferred: &std::collections::HashSet<String>,
 ) {
+    // Entries that take every span NVD has for them: those made from NVD's
+    // spans, and those NVD widened. A product can have several CPE names
+    // (Acrobat Reader's two tracks), and each one's spans count, whichever
+    // comes first.
+    let mut open = std::collections::HashSet::new();
     for (cve, record) in &nvd.records {
         for (vendor_product, spans) in &record.products {
             let product = match catalog.curated_cpe(vendor_product) {
@@ -509,17 +549,38 @@ fn add_nvd(
             if spans.is_empty() {
                 continue;
             }
-            affected
-                .entry((cve.clone(), product.clone()))
-                .or_insert_with(|| Affected {
-                    cve: cve.clone(),
-                    product,
-                    fixed: cvelist::fixed_text(&spans),
-                    spans,
-                    default_affected: false,
-                    fix_url: None,
-                    scheme: feed::VersionScheme::Generic,
-                });
+            let key = (cve.clone(), product.clone());
+            match affected.entry(key.clone()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    open.insert(key);
+                    slot.insert(Affected {
+                        cve: cve.clone(),
+                        product,
+                        fixed: cvelist::fixed_text(&spans),
+                        spans,
+                        default_affected: false,
+                        fix_url: None,
+                        scheme: feed::VersionScheme::Generic,
+                    });
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let entry = slot.get_mut();
+                    let additions = if open.contains(&key) {
+                        spans
+                    } else {
+                        nvd_additions(entry, catalog.product(&product), &spans)
+                    };
+                    let added: Vec<feed::Span> = additions
+                        .into_iter()
+                        .filter(|span| !entry.spans.contains(span))
+                        .collect();
+                    if !added.is_empty() {
+                        open.insert(key);
+                        entry.spans.extend(added);
+                        entry.fixed = cvelist::fixed_text(&entry.spans);
+                    }
+                }
+            }
         }
     }
 }
@@ -703,6 +764,44 @@ fn delta_ops(
     ops
 }
 
+/// The largest share of a channel's affected entries, or of a source's
+/// records, that one run may take away. Ordinary runs remove well under
+/// 0.1% (the largest seen: 0.07%, Ubuntu 24.04), while a source that was
+/// read incompletely loses most of what it had.
+const MAX_SHRINK_PERCENT: usize = 2;
+/// Losses up to this many are not judged: a young release has few entries.
+const MIN_SHRINK: usize = 100;
+
+/// Whether losing `lost` of `before` entries is more than a run may remove.
+pub fn shrunk(before: usize, lost: usize) -> bool {
+    lost > MIN_SHRINK && lost * 100 > before * MAX_SHRINK_PERCENT
+}
+
+/// "deb:ubuntu:20.04" of the Linux entry "affected:CVE-1|deb:ubuntu:20.04:curl".
+fn linux_release_of(key: &str) -> Option<&str> {
+    let (_, product) = key.strip_prefix("affected:")?.split_once('|')?;
+    let package = product.match_indices(':').nth(2)?.0;
+    matches!(product.split(':').next(), Some("deb" | "rpm")).then(|| &product[..package])
+}
+
+/// How many affected entries a channel had and how many of them are gone.
+/// Those of a Linux release that left the channel altogether are not
+/// counted as gone: its distribution stopped issuing advisories for it.
+fn lost_entries(previous: &Published, current: &Published) -> (usize, usize) {
+    let releases: BTreeSet<&str> = current
+        .0
+        .keys()
+        .filter_map(|key| linux_release_of(key))
+        .collect();
+    let entries = previous.0.keys().filter(|key| key.starts_with("affected:"));
+    let lost = entries
+        .clone()
+        .filter(|key| !current.0.contains_key(*key))
+        .filter(|key| linux_release_of(key).is_none_or(|release| releases.contains(release)))
+        .count();
+    (entries.count(), lost)
+}
+
 fn file_ref(path: &str, bytes: &[u8]) -> FileRef {
     FileRef {
         path: path.to_string(),
@@ -721,6 +820,7 @@ struct Run<'a> {
     generated_at: DateTime<Utc>,
     new_lineage: bool,
     keep_deltas: usize,
+    allow_shrink: bool,
 }
 
 impl Run<'_> {
@@ -751,12 +851,31 @@ impl Run<'_> {
                 .collect::<Result<_>>()?,
         );
         let published_path = self.state.join(layout.published());
+        // A published channel whose records are not in the state would get
+        // a delta that deletes nothing: servers start over from the snapshot.
+        let lost_state = channel.feed_id.is_some() && !published_path.exists();
+        if lost_state {
+            eprintln!(
+                "warning: {} is missing; {} starts a new lineage",
+                published_path.display(),
+                layout.channel
+            );
+        }
         let previous = Published::read(&published_path)?;
+        let (before, lost) = lost_entries(&previous, &current);
+        if !self.allow_shrink && shrunk(before, lost) {
+            bail!(
+                "{}: {lost} of {before} affected entries are gone; nothing more is published. \
+                 Run with --allow-shrink if the sources really dropped them.",
+                layout.channel
+            );
+        }
         let changes = delta_ops(&previous, &current, &records);
         drop(previous);
         let record_count = records.len();
         // Without the saved manifest an unchanged channel cannot be republished.
         let new_lineage = self.new_lineage
+            || lost_state
             || channel.feed_id.is_none()
             || (self.release_tag.is_some() && !self.saved_manifest(layout).exists());
         if changes.is_empty() && !new_lineage {
@@ -923,22 +1042,37 @@ async fn gather(args: &BuildArgs, catalog: &catalog::Catalog, full: bool) -> Res
     if !args.no_linux {
         let mut indexes = Vec::new();
         for source in osv::SOURCES {
-            indexes
-                .push(osv::update(&client, &cache, &args.state, source, full, args.offline).await?);
+            let index = osv::update(
+                &client,
+                &cache,
+                &args.state,
+                source,
+                full,
+                args.offline,
+                args.allow_shrink,
+            )
+            .await?;
+            indexes.push(index);
         }
         let indexes: Vec<&osv::Index> = indexes.iter().collect();
-        linux = osv::merge(&indexes);
+        let mut merged = osv::Merged::new(&indexes);
         let index_of = |directory: &str| {
             osv::SOURCES
                 .iter()
                 .position(|source| source.directory == directory)
                 .map(|position| indexes[position])
         };
-        if let (Some(rhel), Some(rocky)) = (index_of("Red Hat"), index_of("Rocky Linux")) {
-            let since = Utc::now() - chrono::Duration::days(osv::ROCKY_FILL_IN_DAYS);
-            let filled = osv::rocky_fill_in(&mut linux, rhel, rocky, since);
-            eprintln!("Rocky Linux: {filled} package fixes taken from Red Hat errata");
+        let since = Utc::now() - chrono::Duration::days(osv::FILL_IN_DAYS);
+        for derivative in osv::DERIVATIVES {
+            if let (Some(rhel), Some(own)) = (index_of("Red Hat"), index_of(derivative.directory)) {
+                let filled = merged.fill_in(rhel, own, derivative, since);
+                eprintln!(
+                    "{}: {filled} package fixes taken from Red Hat errata",
+                    derivative.directory
+                );
+            }
         }
+        linux = merged.into_spans();
         linux_releases = osv::active_releases(
             &indexes,
             Utc::now() - chrono::Duration::days(ACTIVE_RELEASE_DAYS),
@@ -1260,6 +1394,7 @@ async fn build(args: BuildArgs) -> Result<()> {
         generated_at: Utc::now(),
         new_lineage: args.new_lineage,
         keep_deltas: args.keep_deltas,
+        allow_shrink: args.allow_shrink,
     };
     let sources = CveSources::of(&gathered);
     let mut changed = false;
@@ -1539,6 +1674,7 @@ mod tests {
             offline: true,
             keep_deltas: 240,
             new_lineage: false,
+            allow_shrink: false,
             release_tag_prefix: Some("feed-".into()),
         };
 
@@ -1667,6 +1803,113 @@ mod tests {
         assert_eq!(affected.len(), 7);
         assert!(affected.contains_key(&("CVE-2021-1".into(), "macos".into())));
         assert!(affected.contains_key(&("CVE-2021-2".into(), "putty".into())));
+    }
+
+    #[test]
+    fn nvd_ranges_widen_entries_that_leave_versions_out() {
+        let catalog =
+            catalog::Catalog::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog.toml"))
+                .unwrap();
+        let spans = |value: serde_json::Value| -> Vec<feed::Span> {
+            serde_json::from_value(value).unwrap()
+        };
+        let point = |version: &str| serde_json::json!({"affected": true, "start": version, "end": version, "end_inclusive": true});
+        let mut index = nvd::Index::default();
+        let mut nvd_record = |cve: &str, product: &str, value: serde_json::Value| {
+            index
+                .records
+                .entry(cve.to_string())
+                .or_default()
+                .products
+                .insert(product.to_string(), spans(value));
+        };
+        // WinRAR: the CNA names the tested version, NVD the range.
+        nvd_record(
+            "CVE-1",
+            "rarlab:winrar",
+            serde_json::json!([{"affected": true, "end": "7.12"}]),
+        );
+        // Adobe Reader: the CNA bounds the classic track, NVD the continuous.
+        nvd_record(
+            "CVE-2",
+            "adobe:acrobat_reader_dc",
+            serde_json::json!([{"affected": true, "start": "15.007.20033", "end": "23.006.20320"}]),
+        );
+        // Chrome: the vendor's range stays, whatever NVD says.
+        nvd_record(
+            "CVE-3",
+            "google:chrome",
+            serde_json::json!([{"affected": true, "start": "100.0", "end": "150.0"}]),
+        );
+        // Java: Oracle's notation is not compared with NVD's.
+        nvd_record(
+            "CVE-4",
+            "oracle:jre",
+            serde_json::json!([{"affected": true, "end": "30.0"}]),
+        );
+        // Git: two CPE names of one product, each with a range of its own,
+        // on a tested version (CVE-5) and with no vendor entry (CVE-6).
+        for cve in ["CVE-5", "CVE-6"] {
+            nvd_record(
+                cve,
+                "git:git",
+                serde_json::json!([{"affected": true, "end": "2.45.1"}]),
+            );
+            nvd_record(
+                cve,
+                "gitforwindows:git",
+                serde_json::json!([{"affected": true, "start": "2.46.0", "end": "2.46.1"}]),
+            );
+        }
+        let mut affected = Entries::new();
+        for known in [
+            entry("CVE-5", "git", serde_json::json!([point("2.45.0")]), false),
+            entry("CVE-1", "winrar", serde_json::json!([point("7.11")]), false),
+            entry(
+                "CVE-2",
+                "adobe-acrobat-reader",
+                serde_json::json!([{"affected": true, "end": "20.005.30514", "end_inclusive": true}]),
+                false,
+            ),
+            entry(
+                "CVE-3",
+                "google-chrome",
+                serde_json::json!([{"affected": true, "end": "140.0.7339.185"}]),
+                false,
+            ),
+            entry(
+                "CVE-4",
+                "oracle-java-se",
+                serde_json::json!([point("27")]),
+                false,
+            ),
+        ] {
+            affected.insert((known.cve.clone(), known.product.clone()), known);
+        }
+        add_nvd(&mut affected, &catalog, &index, &HashSet::new());
+        let of = |cve: &str, product: &str| &affected[&(cve.to_string(), product.to_string())];
+        let winrar = of("CVE-1", "winrar");
+        assert_eq!(winrar.affects("7.00"), Some(true));
+        assert_eq!(winrar.affects("7.11"), Some(true));
+        assert_eq!(winrar.affects("7.12"), Some(false));
+        assert_eq!(winrar.fixed.as_deref(), Some("7.12"));
+        let reader = of("CVE-2", "adobe-acrobat-reader");
+        assert_eq!(reader.affects("23.003.20244"), Some(true));
+        assert_eq!(reader.affects("23.006.20320"), Some(false));
+        assert_eq!(reader.affects("20.005.30514"), Some(true));
+        assert_eq!(reader.affects("26.001.21529"), Some(false));
+        assert_eq!(reader.spans.len(), 2, "{:?}", reader.spans);
+        let chrome = of("CVE-3", "google-chrome");
+        assert_eq!(chrome.affects("141.0"), Some(false));
+        assert_eq!(chrome.spans.len(), 1);
+        assert_eq!(of("CVE-4", "oracle-java-se").spans.len(), 1);
+        for cve in ["CVE-5", "CVE-6"] {
+            let git = of(cve, "git");
+            assert_eq!(git.affects("2.44.0"), Some(true), "{cve}");
+            assert_eq!(git.affects("2.45.1"), Some(false), "{cve}");
+            assert_eq!(git.affects("2.46.0"), Some(true), "{cve}");
+            assert_eq!(git.affects("2.46.1"), Some(false), "{cve}");
+        }
     }
 
     #[test]
@@ -1842,6 +2085,7 @@ mod tests {
             offline: true,
             keep_deltas: 240,
             new_lineage: false,
+            allow_shrink: false,
             release_tag_prefix: Some("feed-".into()),
         };
         let public = RsaPublicKey::from(&key);
@@ -1939,5 +2183,131 @@ mod tests {
             Some((RecordKind::Affected, "CVE-1|windows-client-26100"))
         );
         assert_eq!(parse_record_key("bogus"), None);
+    }
+
+    /// Affected entries "CVE-<n>|<product>" for n in `numbers`.
+    fn linux_records(product: &str, numbers: std::ops::Range<u32>) -> BTreeMap<String, Record> {
+        numbers
+            .map(|number| {
+                let entry = Affected {
+                    cve: format!("CVE-2026-{number}"),
+                    product: product.into(),
+                    spans: Vec::new(),
+                    default_affected: true,
+                    fixed: None,
+                    fix_url: None,
+                    scheme: feed::VersionScheme::Dpkg,
+                };
+                let id = feed::affected_id(&entry.cve, product);
+                (
+                    record_key(RecordKind::Affected, &id),
+                    Record::Affected(entry),
+                )
+            })
+            .collect()
+    }
+
+    fn published(records: &BTreeMap<String, Record>) -> Published {
+        Published(
+            records
+                .iter()
+                .map(|(key, record)| (key.clone(), Published::digest(record).unwrap()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_run_may_remove_a_small_share_of_the_entries_only() {
+        // Ordinary runs: 512 of 721,169 (Ubuntu 24.04), 25 of 64,000 (Debian 12).
+        assert!(!shrunk(721_169, 512));
+        assert!(!shrunk(64_000, 25));
+        assert!(!shrunk(64_000, 1_280));
+        assert!(shrunk(64_000, 1_281));
+        assert!(shrunk(64_000, 64_000));
+        // A young release with few entries.
+        assert!(!shrunk(300, 100));
+        assert!(shrunk(300, 101));
+        assert!(!shrunk(0, 0));
+
+        assert_eq!(
+            linux_release_of("affected:CVE-1|deb:ubuntu:20.04:curl"),
+            Some("deb:ubuntu:20.04")
+        );
+        assert_eq!(
+            linux_release_of("affected:CVE-1|rpm:rhel:9:curl"),
+            Some("rpm:rhel:9")
+        );
+        assert_eq!(linux_release_of("affected:CVE-1|cpe:haxx:curl"), None);
+        assert_eq!(linux_release_of("cve:CVE-1"), None);
+
+        let mut before = linux_records("deb:ubuntu:20.04:curl", 0..400);
+        before.extend(linux_records("deb:ubuntu:24.04:curl", 0..600));
+        before.insert("cve:CVE-2026-1".into(), cve("CVE-2026-1"));
+        let before = published(&before);
+        // Entries gone from a release that is still there are lost...
+        let mut after = linux_records("deb:ubuntu:20.04:curl", 0..400);
+        after.extend(linux_records("deb:ubuntu:24.04:curl", 0..450));
+        assert_eq!(lost_entries(&before, &published(&after)), (1000, 150));
+        // ...those of a release that ended are not.
+        let after = published(&linux_records("deb:ubuntu:24.04:curl", 0..590));
+        assert_eq!(lost_entries(&before, &after), (1000, 10));
+        // A channel of other products counts every entry.
+        let main = published(&linux_records("google-chrome", 0..500));
+        let less = published(&linux_records("google-chrome", 0..200));
+        assert_eq!(lost_entries(&main, &less), (500, 300));
+    }
+
+    #[test]
+    fn a_channel_that_lost_many_entries_is_not_published() {
+        let root = std::env::temp_dir().join(format!("vuln-feed-test-{}", uuid::Uuid::new_v4()));
+        let key = RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let run = |allow_shrink: bool| Run {
+            key: &key,
+            out: &root,
+            state: &root,
+            release_tag: None,
+            generated_at: Utc::now(),
+            new_lineage: false,
+            keep_deltas: 10,
+            allow_shrink,
+        };
+        let layout = Layout {
+            channel: "linux-debian-12",
+            release: false,
+        };
+        let records = |count: u32| linux_records("deb:debian:12:curl", 0..count);
+        let mut channel = ChannelState::default();
+        assert!(run(false)
+            .publish(&layout, &mut channel, records(1000))
+            .unwrap());
+        // A few entries go away in any run.
+        assert!(run(false)
+            .publish(&layout, &mut channel, records(990))
+            .unwrap());
+        assert_eq!(channel.version, Some(2));
+        // Most of them gone: a source was not read. Nothing is written.
+        let state = std::fs::read(root.join(layout.published())).unwrap();
+        let error = run(false)
+            .publish(&layout, &mut channel, records(400))
+            .unwrap_err();
+        assert!(error.to_string().contains("590 of 990"), "{error}");
+        assert_eq!(channel.version, Some(2));
+        assert_eq!(std::fs::read(root.join(layout.published())).unwrap(), state);
+        // Unless the loss is meant.
+        assert!(run(true)
+            .publish(&layout, &mut channel, records(400))
+            .unwrap());
+        assert_eq!((channel.version, channel.deltas.len()), (Some(3), 2));
+
+        // Without the records it published, a channel cannot say what to
+        // delete: it starts over from a snapshot.
+        let lineage = channel.feed_id.clone();
+        std::fs::remove_file(root.join(layout.published())).unwrap();
+        assert!(run(false)
+            .publish(&layout, &mut channel, records(400))
+            .unwrap());
+        assert_ne!(channel.feed_id, lineage);
+        assert_eq!((channel.version, channel.deltas.len()), (Some(4), 0));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
