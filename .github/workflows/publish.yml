@@ -15,6 +15,10 @@ on:
         description: Start a new lineage (after rotating the signing key)
         type: boolean
         default: false
+      allow_shrink:
+        description: Publish although a channel or a source lost many records (after checking that the loss is real)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -130,6 +134,7 @@ jobs:
         env:
           SIGNING_KEY: ${{ secrets.VULN_FEED_SIGNING_KEY }}
           NEW_LINEAGE: ${{ inputs.new_lineage && '--new-lineage' || '' }}
+          ALLOW_SHRINK: ${{ inputs.allow_shrink && '--allow-shrink' || '' }}
         run: |
           if [ -z "$SIGNING_KEY" ]; then echo "VULN_FEED_SIGNING_KEY is not set" >&2; exit 1; fi
           key="$RUNNER_TEMP/signing.pem"
@@ -138,7 +143,7 @@ jobs:
           ./target/release/remotto-vuln-feed build \
             --cvelist cvelistV5 --catalog catalog.toml \
             --state state --out out --key "$key" --msrc \
-            --release-tag-prefix "$TAG_PREFIX" $NEW_LINEAGE
+            --release-tag-prefix "$TAG_PREFIX" $NEW_LINEAGE $ALLOW_SHRINK
 
       - name: Publish the release
         run: |

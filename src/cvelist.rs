@@ -60,6 +60,8 @@ fn truncate(value: &str, max: usize) -> String {
 /// A usable version from a CVE "version"/"lessThan" field, or None for
 /// placeholders such as "0", "*", "n/a" or "unspecified".
 fn clean(value: &str) -> Option<String> {
+    // Microsoft has pasted zero-width spaces after a build number.
+    let value = value.replace(['\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}'], "");
     let value = value.trim().trim_start_matches(['<', '>', '=', ' ']).trim();
     // ZDI writes "24.08 (x64)".
     let value = value.split(" (").next().unwrap_or("").trim();
@@ -290,6 +292,47 @@ fn entry_spans(
     Some((spans, default_affected))
 }
 
+/// Whether the entry names nothing but single affected versions ("24.08").
+/// Researchers' advisories list the version they tested, not the range: such
+/// an entry says where the vulnerability was found, and ranges from CISA or
+/// NVD are added to it instead of being ignored.
+pub(crate) fn points_only(spans: &[Span], default_affected: bool) -> bool {
+    !default_affected
+        && !spans.is_empty()
+        && spans.iter().all(|span| {
+            span.affected && span.end_inclusive && span.start.is_some() && span.start == span.end
+        })
+}
+
+/// Node.js records list the newest affected release of each supported line
+/// as a single version ("22.22.3", "24.16.0"): the releases of that major
+/// line up to it are affected (`Entry::latest_of_major`).
+fn extend_to_major_lines(spans: &mut [Span]) {
+    for span in spans.iter_mut().filter(|span| {
+        span.affected && span.end_inclusive && span.start.is_some() && span.start == span.end
+    }) {
+        if let Some((major, _)) = span.end.as_deref().and_then(line) {
+            span.start = Some(major.to_string());
+        }
+    }
+}
+
+/// On the release lines before the one a record names, a product listed in
+/// `updated_by` carries the fix (Safari updates WebKit on older macOS
+/// releases). When the record lists one of those products too, each "below
+/// X" range of `spans` starts at X's release line; the older lines are
+/// judged by the other product's installed version.
+fn start_at_named_lines(spans: &mut [Span]) {
+    for span in spans
+        .iter_mut()
+        .filter(|span| span.affected && span.start.is_none())
+    {
+        if let Some((major, _)) = span.end.as_deref().and_then(line) {
+            span.start = Some(major.to_string());
+        }
+    }
+}
+
 /// The fixes worth showing: upper bounds of affected ranges, else the first
 /// fixed release of each line.
 pub fn fixed_text(spans: &[Span]) -> Option<String> {
@@ -312,9 +355,74 @@ pub fn fixed_text(spans: &[Span]) -> Option<String> {
     (!fixes.is_empty()).then(|| fixes.join(", "))
 }
 
-/// Windows release named by Microsoft's CVE product and version, e.g.
-/// ("Windows 11 Version 24H2", "10.0.26100.0") -> (false, 26100).
-fn windows_release(vendor: &str, product: &str, version: &str) -> Option<(bool, u32, String)> {
+/// The build of "10.0.<build>.<revision>"; None for "10.0.0", which names no
+/// release (Windows 10 began with build 10240).
+fn windows_build(version: &str) -> Option<u32> {
+    let build: u32 = version
+        .trim()
+        .strip_prefix("10.0.")?
+        .split('.')
+        .next()?
+        .parse()
+        .ok()?;
+    (build >= 10240).then_some(build)
+}
+
+/// Builds of the Windows client releases, by the label in Microsoft's
+/// product names ("Windows 10 Version 21H2", "Windows 11 version 24H2").
+const WINDOWS_CLIENT_RELEASES: &[(&str, &str, u32)] = &[
+    ("windows 10", "1507", 10240),
+    ("windows 10", "1511", 10586),
+    ("windows 10", "1607", 14393),
+    ("windows 10", "1703", 15063),
+    ("windows 10", "1709", 16299),
+    ("windows 10", "1803", 17134),
+    ("windows 10", "1809", 17763),
+    ("windows 10", "1903", 18362),
+    ("windows 10", "1909", 18363),
+    ("windows 10", "2004", 19041),
+    ("windows 10", "20h2", 19042),
+    ("windows 10", "21h1", 19043),
+    ("windows 10", "21h2", 19044),
+    ("windows 10", "22h2", 19045),
+    ("windows 11", "21h2", 22000),
+    ("windows 11", "22h2", 22621),
+    ("windows 11", "23h2", 22631),
+    ("windows 11", "24h2", 26100),
+    ("windows 11", "25h2", 26200),
+];
+
+/// Releases that are one code base and get the same update revisions: a fix
+/// in 19041.3803 is in 19044.3803 too.
+const WINDOWS_SERVICING: &[&[u32]] = &[
+    &[18362, 18363],
+    &[19041, 19042, 19043, 19044, 19045],
+    &[22621, 22631],
+    &[26100, 26200],
+];
+
+fn same_servicing(left: u32, right: u32) -> bool {
+    left == right
+        || WINDOWS_SERVICING
+            .iter()
+            .any(|builds| builds.contains(&left) && builds.contains(&right))
+}
+
+/// Windows release named by Microsoft's CVE product and version entry, e.g.
+/// ("Windows 11 Version 24H2", 10.0.26100.0 up to 10.0.26100.1742) ->
+/// (false, 26100). Microsoft's records mix the numbers up, so the release is
+/// taken from the product name where it carries one, then from the first
+/// affected version, then from the fixed build:
+///
+/// - the first affected version has been "10.0.0" (Windows 11 21H2 through
+///   2024) and the build of the release before ("10.0.19043.0" for Windows
+///   10 21H2 from 2022 to 2024);
+/// - the fixed build has been a sibling's ("10.0.19041.3803" for Windows 10
+///   21H2, "10.0.26200.4349" for Windows Server 2025), which is the same
+///   revision (`same_servicing`);
+/// - a fixed build of an unrelated release ("10.0.22621.1574" for Windows
+///   11 21H2) says nothing usable, and the entry is skipped.
+fn windows_release(vendor: &str, product: &str, version: &Value) -> Option<(bool, u32, String)> {
     if !vendor.trim().eq_ignore_ascii_case("microsoft") {
         return None;
     }
@@ -323,28 +431,42 @@ fn windows_release(vendor: &str, product: &str, version: &str) -> Option<(bool, 
     if !(server || lower.starts_with("windows 10") || lower.starts_with("windows 11")) {
         return None;
     }
-    let build: u32 = version
-        .trim()
-        .strip_prefix("10.0.")?
-        .split('.')
-        .next()?
-        .parse()
-        .ok()?;
-    // "10.0.0" names no release; Windows 10 began with build 10240.
-    if build < 10240 {
+    let named = WINDOWS_CLIENT_RELEASES
+        .iter()
+        .find(|(system, label, _)| {
+            !server
+                && lower.starts_with(system)
+                && lower.split_whitespace().any(|word| word == *label)
+        })
+        .map(|(_, _, build)| *build);
+    let fixed = ["lessThan", "lessThanOrEqual"]
+        .iter()
+        .find_map(|key| windows_build(text(version, key)));
+    let first = windows_build(text(version, "version"));
+    // Without a build in either field the entry sets no range ("N/A").
+    let build = named
+        .filter(|_| first.or(fixed).is_some())
+        .or(first)
+        .or(fixed)
+        .map(|build| if server { server_build(build) } else { build })?;
+    if fixed.is_some_and(|fixed| !same_servicing(fixed, build)) {
         return None;
     }
     let name = product
         .trim()
         .replace(" (Server Core installation)", "")
         .replace(" version ", " Version ");
-    // Microsoft's records of 2022 and 2023 give "Windows 10 Version 21H2"
-    // builds of 19043, which is 21H1 (21H2 is 19044).
-    let name = match (server, build) {
-        (false, 19043) => "Windows 10 Version 21H1".to_string(),
-        _ => name,
-    };
     Some((server, build, name))
+}
+
+/// The build a Windows Server release reports. Windows Server 2025 shares
+/// its updates with Windows 11 25H2 and some of its records name that
+/// release's build (26200), which no server reports.
+fn server_build(build: u32) -> u32 {
+    match build {
+        26200 => 26100,
+        other => other,
+    }
 }
 
 fn windows_version(build: u32) -> impl Fn(&str) -> Option<String> {
@@ -352,6 +474,26 @@ fn windows_version(build: u32) -> impl Fn(&str) -> Option<String> {
         let rest = version.trim().strip_prefix("10.0.")?;
         (rest.split('.').next()?.parse::<u32>().ok()? == build).then(|| rest.to_string())
     }
+}
+
+/// A Windows version entry written in the builds of its release: a first
+/// affected version of "10.0.0" or of another release ("10.0.19043.0" up to
+/// "10.0.19044.2486") becomes the release's first build, and a fixed build
+/// of a sibling release keeps its revision ("10.0.19041.3803" of Windows 10
+/// 21H2 is "10.0.19044.3803").
+fn windows_entry(version: &Value, build: u32) -> Value {
+    let mut entry = version.clone();
+    if windows_build(text(version, "version")) != Some(build) {
+        entry["version"] = Value::String(format!("10.0.{build}.0"));
+    }
+    for key in ["lessThan", "lessThanOrEqual"] {
+        let bound = text(version, key).trim();
+        if windows_build(bound).is_some_and(|written| written != build) {
+            let revision = bound.splitn(4, '.').nth(3).unwrap_or("0");
+            entry[key] = Value::String(format!("10.0.{build}.{revision}"));
+        }
+    }
+    entry
 }
 
 fn scores(container: &Value, origin: ScoreOrigin, provider: &str) -> Vec<Score> {
@@ -542,7 +684,10 @@ fn parse_record(document: &Value, catalog: &Catalog, require_affected: bool) -> 
                     Listing::Ranges => entry_spans(entry, &|v| selected.bound(v, published_year)),
                     Listing::LatestPerLine => latest_per_line(entry).map(|spans| (spans, false)),
                 };
-                if let Some((spans, default_affected)) = spans {
+                if let Some((mut spans, default_affected)) = spans {
+                    if selected.latest_of_major {
+                        extend_to_major_lines(&mut spans);
+                    }
                     // The product reads this name only where it lists the
                     // fixed releases of every line (`Selector::fixed_only`).
                     if *fixed_only && spans.iter().any(|span| span.affected) {
@@ -580,16 +725,14 @@ fn parse_record(document: &Value, catalog: &Catalog, require_affected: bool) -> 
                 .into_iter()
                 .flatten()
             {
-                let Some((server, build, name)) =
-                    windows_release(vendor, product, text(version, "version"))
-                else {
+                let Some((server, build, name)) = windows_release(vendor, product, version) else {
                     continue;
                 };
                 let key = format!(
                     "windows-{}-{build}",
                     if server { "server" } else { "client" }
                 );
-                let single = serde_json::json!({"versions": [version]});
+                let single = serde_json::json!({"versions": [windows_entry(version, build)]});
                 if let Some((spans, default_affected)) =
                     entry_spans(&single, &windows_version(build))
                 {
@@ -606,8 +749,13 @@ fn parse_record(document: &Value, catalog: &Catalog, require_affected: bool) -> 
             }
         }
         for (product, spans, default_affected) in found {
-            // The CNA's description of a product wins over ADP additions.
-            if !source && affected.iter().any(|entry| entry.product == product) {
+            // The CNA's description of a product wins over ADP additions,
+            // unless it only names the versions the vulnerability was seen in.
+            if !source
+                && affected.iter().any(|entry| {
+                    entry.product == product && !points_only(&entry.spans, entry.default_affected)
+                })
+            {
                 continue;
             }
             merge(&mut affected, &id, &product, spans, default_affected);
@@ -615,8 +763,16 @@ fn parse_record(document: &Value, catalog: &Catalog, require_affected: bool) -> 
     }
     // Release lines are told apart once every entry of a product is merged:
     // Apple and Mozilla have listed each line as an entry of its own.
+    let listed: Vec<String> = affected.iter().map(|entry| entry.product.clone()).collect();
     for entry in &mut affected {
         branch_ranges(&mut entry.spans);
+        let updated_elsewhere = catalog.products.iter().any(|product| {
+            product.key == entry.product
+                && product.updated_by.iter().any(|key| listed.contains(key))
+        });
+        if updated_elsewhere {
+            start_at_named_lines(&mut entry.spans);
+        }
         entry.fixed = fixed_text(&entry.spans);
     }
     if require_affected && affected.is_empty() {
@@ -1270,8 +1426,7 @@ mod tests {
         assert_eq!(client.affects("26100.6899"), Some(false));
         assert_eq!(client.fixed.as_deref(), Some("26100.6899"));
 
-        // CVE-2024-6768 names "10.0.0": no release. Build 19043 is 21H1,
-        // whatever Microsoft's records of 2022 and 2023 call it.
+        // CVE-2024-6768 names "10.0.0" and no fixed build: no release.
         let odd = |product: &str, version: Value| {
             parse(
                 &document(
@@ -1285,13 +1440,188 @@ mod tests {
             serde_json::json!({"version": "10.0.0", "status": "affected"})
         )
         .is_none());
-        let mislabeled = odd(
-            "Windows 10 Version 21H2",
-            serde_json::json!({"version": "10.0.19043.0", "lessThan": "10.0.19043.1466", "versionType": "custom", "status": "affected"}),
+    }
+
+    #[test]
+    fn webkit_fixes_reach_older_macos_releases_through_safari() {
+        let below = |product: &str, versions: &[&str]| {
+            let versions: Vec<Value> = versions
+                .iter()
+                .map(|version| serde_json::json!({"version": "0", "status": "affected", "lessThan": version, "versionType": "custom"}))
+                .collect();
+            serde_json::json!({"vendor": "Apple", "product": product, "versions": versions})
+        };
+        let entry_of = |parsed: &Parsed, product: &str| {
+            parsed
+                .affected
+                .iter()
+                .find(|entry| entry.product == product)
+                .unwrap()
+                .clone()
+        };
+        // CVE-2025-43529: WebKit, fixed in Safari 26.2 and macOS 26.2.
+        let webkit = parse(
+            &document(serde_json::json!([
+                below("Safari", &["26.2"]),
+                below("macOS", &["26.2"])
+            ])),
+            &catalog(),
         )
         .unwrap();
-        assert_eq!(mislabeled.windows[0].key, "windows-client-19043");
-        assert_eq!(mislabeled.windows[0].name, "Windows 10 Version 21H1");
+        let macos = entry_of(&webkit, "macos");
+        assert_eq!(macos.affects("26.1"), Some(true));
+        assert_eq!(macos.affects("26.2"), Some(false));
+        assert_eq!(macos.affects("15.7.4"), Some(false), "{:?}", macos.spans);
+        let safari = entry_of(&webkit, "safari");
+        assert_eq!(safari.affects("18.6"), Some(true));
+        assert_eq!(safari.affects("26.2"), Some(false));
+        // Each line the record names starts at itself.
+        let lines = parse(
+            &document(serde_json::json!([
+                below("Safari", &["26.2"]),
+                below("macOS", &["14.8.3", "15.7.3", "26.2"])
+            ])),
+            &catalog(),
+        )
+        .unwrap();
+        let macos = entry_of(&lines, "macos");
+        assert_eq!(macos.affects("13.7.8"), Some(false));
+        assert_eq!(macos.affects("14.8.2"), Some(true));
+        assert_eq!(macos.affects("15.7.3"), Some(false));
+        // Without Safari in the record the older releases stay affected.
+        let system = parse(
+            &document(serde_json::json!([below("macOS", &["26.3"])])),
+            &catalog(),
+        )
+        .unwrap();
+        assert_eq!(entry_of(&system, "macos").affects("15.7.4"), Some(true));
+    }
+
+    #[test]
+    fn node_lists_the_newest_affected_release_of_each_line() {
+        // CVE-2026-48615.
+        let parsed = parse(
+            &document(serde_json::json!([{"vendor": "nodejs", "product": "node", "versions": [
+                {"version": "22.22.3", "status": "affected", "lessThanOrEqual": "22.22.3", "versionType": "semver"},
+                {"version": "24.16.0", "status": "affected", "lessThanOrEqual": "24.16.0", "versionType": "semver"},
+                {"version": "4.0", "status": "affected", "lessThan": "4.*", "versionType": "semver"}]}])),
+            &catalog(),
+        )
+        .unwrap();
+        let entry = &parsed.affected[0];
+        assert_eq!(entry.product, "nodejs");
+        assert_eq!(entry.affects("22.11.0"), Some(true), "{:?}", entry.spans);
+        assert_eq!(entry.affects("22.22.3"), Some(true));
+        assert_eq!(entry.affects("22.22.4"), Some(false));
+        assert_eq!(entry.affects("23.5.0"), Some(false));
+        assert_eq!(entry.affects("24.16.0"), Some(true));
+        assert_eq!(entry.affects("4.9.1"), Some(true));
+        assert_eq!(entry.affects("21.7.3"), Some(false));
+    }
+
+    #[test]
+    fn ranges_from_cisa_are_added_to_a_tested_version() {
+        // CVE-2025-0411: the CNA names the version the researcher tested.
+        let mut document = document(serde_json::json!([{"vendor": "7-Zip", "product": "7-Zip",
+            "versions": [{"version": "24.08 (x64)", "status": "affected"}]}]));
+        document["containers"]["adp"][0]["affected"] = serde_json::json!([{
+            "vendor": "7-zip", "product": "7-zip", "cpes": ["cpe:2.3:a:7-zip:7-zip:*:*:*:*:*:*:*:*"],
+            "versions": [{"version": "0", "lessThan": "24.09", "status": "affected", "versionType": "custom"}]}]);
+        let parsed = parse(&document, &catalog()).unwrap();
+        let entry = &parsed.affected[0];
+        assert_eq!(entry.product, "7-zip");
+        assert_eq!(entry.affects("23.01"), Some(true), "{:?}", entry.spans);
+        assert_eq!(entry.affects("24.08"), Some(true));
+        assert_eq!(entry.affects("24.09"), Some(false));
+        assert_eq!(entry.fixed.as_deref(), Some("24.09"));
+
+        // A range the CNA gave is not widened by an ADP.
+        let mut ranged = self::document(serde_json::json!([{"vendor": "7-Zip", "product": "7-Zip",
+            "versions": [{"version": "24.00", "lessThan": "24.09", "status": "affected", "versionType": "custom"}]}]));
+        ranged["containers"]["adp"][0]["affected"] = serde_json::json!([{
+            "vendor": "7-zip", "product": "7-zip",
+            "versions": [{"version": "0", "lessThan": "25.00", "status": "affected", "versionType": "custom"}]}]);
+        let parsed = parse(&ranged, &catalog()).unwrap();
+        assert_eq!(parsed.affected[0].affects("23.01"), Some(false));
+        assert_eq!(parsed.affected[0].affects("24.10"), Some(false));
+    }
+
+    #[test]
+    fn windows_releases_are_told_by_the_fixed_build_and_the_product_name() {
+        let release = |product: &str, version: &str, less_than: &str| {
+            let parsed = parse(
+                &document(serde_json::json!([{"vendor": "Microsoft", "product": product, "versions": [
+                    {"version": version, "lessThan": less_than, "versionType": "custom", "status": "affected"}]}])),
+                &catalog(),
+            )
+            .unwrap();
+            assert_eq!(parsed.windows.len(), 1);
+            (parsed.windows[0].clone(), parsed.affected[0].clone())
+        };
+        // Windows 11 21H2 through 2024: the first affected version is "10.0.0".
+        let (product, entry) = release("Windows 11 version 21H2", "10.0.0", "10.0.22000.3197");
+        assert_eq!(product.key, "windows-client-22000");
+        assert_eq!(product.name, "Windows 11 Version 21H2");
+        assert_eq!(entry.affects("22000.3079"), Some(true));
+        assert_eq!(entry.affects("22000.3197"), Some(false));
+        // Windows 10 21H2 from 2022 to 2024: it starts at the build of 21H1.
+        let (product, entry) =
+            release("Windows 10 Version 21H2", "10.0.19043.0", "10.0.19044.4780");
+        assert_eq!(product.key, "windows-client-19044");
+        assert_eq!(entry.affects("19044.4651"), Some(true));
+        assert_eq!(entry.affects("19044.4780"), Some(false));
+        // Fixed builds written with a sibling release's number keep the revision.
+        for less_than in ["10.0.19043.1466", "10.0.19041.3803"] {
+            let (product, entry) = release("Windows 10 Version 21H2", "10.0.19043.0", less_than);
+            assert_eq!(product.key, "windows-client-19044", "{less_than}");
+            assert_eq!(product.name, "Windows 10 Version 21H2");
+            let revision = less_than.rsplit('.').next().unwrap();
+            assert_eq!(entry.fixed, Some(format!("19044.{revision}")));
+            assert_eq!(entry.affects("19044.1"), Some(true));
+            assert_eq!(entry.affects(&format!("19044.{revision}")), Some(false));
+        }
+        let (product, _) = release("Windows 10 Version 21H1", "10.0.0", "10.0.19043.1415");
+        assert_eq!(product.key, "windows-client-19043");
+        let (product, _) = release("Windows 10 Version 1809", "10.0.0", "10.0.17763.2366");
+        assert_eq!(product.key, "windows-client-17763");
+        let (product, _) = release("Windows Server 2022", "10.0.20348.0", "10.0.20348.2655");
+        assert_eq!(product.key, "windows-server-20348");
+        // CVE-2025-49735: Windows Server 2025 fixed in "10.0.26200.4349".
+        let (product, entry) = release("Windows Server 2025", "10.0.26100.0", "10.0.26200.4349");
+        assert_eq!(product.key, "windows-server-26100");
+        assert_eq!(entry.fixed.as_deref(), Some("26100.4349"));
+        // The same record with a first version that names no build.
+        let (product, entry) = release("Windows Server 2025", "10.0.0", "10.0.26200.4349");
+        assert_eq!(product.key, "windows-server-26100");
+        assert_eq!(entry.fixed.as_deref(), Some("26100.4349"));
+        // Windows 11 25H2 is a release of its own.
+        let (product, _) = release("Windows 11 Version 25H2", "10.0.0", "10.0.26200.4349");
+        assert_eq!(product.key, "windows-client-26200");
+        // CVE-2024-43513: zero-width spaces after the build.
+        let (_, entry) = release(
+            "Windows 10 Version 22H2",
+            "10.0.19045.0",
+            "10.0.19045.5000\u{200b}\u{200b}",
+        );
+        assert_eq!(entry.fixed.as_deref(), Some("19045.5000"));
+        // CVE-2013-3900: every version, which a build cannot tell.
+        assert!(parse(
+            &document(
+                serde_json::json!([{"vendor": "Microsoft", "product": "Windows 11 Version 24H2",
+                "versions": [{"version": "N/A", "status": "affected"}]}])
+            ),
+            &catalog(),
+        )
+        .is_none());
+        // CVE-2023-21684: Windows 11 21H2 "fixed" in a build of 22H2.
+        let unrelated = parse(
+            &document(
+                serde_json::json!([{"vendor": "Microsoft", "product": "Windows 11 version 21H2", "versions": [
+                {"version": "10.0.0", "lessThan": "10.0.22621.1574", "versionType": "custom", "status": "affected"}]}]),
+            ),
+            &catalog(),
+        );
+        assert!(unrelated.is_none());
     }
 
     #[test]

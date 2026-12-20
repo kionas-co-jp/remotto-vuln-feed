@@ -21,6 +21,17 @@
 #                   published: such a bound is another product's version and
 #                   is dropped. Add each new line; unlisted newer lines are
 #                   not judged
+#   latest_of_major a single version in a record is the newest affected
+#                   release of its major line; the line's earlier releases
+#                   are affected too
+#   add_nvd_ranges  the CNA lists one release track and NVD the other: NVD's
+#                   ranges are added to every record of the product
+#   updated_by      keys of products that carry this product's fixes to its
+#                   older release lines (Safari updates WebKit on the macOS
+#                   releases before the newest). In a record that also lists
+#                   one of them, a "below X" range of this product starts at
+#                   X's release line: the older lines are judged by the
+#                   version of the other product they have installed
 #   esr_lines       versions X.Y with Y above 0 are extended support releases
 #                   of line X; a record that does not name a supported line
 #                   leaves it unaffected (src/esr.rs)
@@ -38,8 +49,8 @@
 # NVD) becomes an inferred product of the "main" channel: its names come from
 # the NVD CPE dictionary, and it matches installed programs of the CPE vendor
 # on Windows and programs whose bundle identifier or name carries the vendor
-# on macOS. Findings are shown as inferred. [[override]] entries adjust them by
-# CPE name:
+# on macOS, or on one of the two when its CPE names are all for that one.
+# Findings are shown as inferred. [[override]] entries adjust them by CPE name:
 #
 #   [[override]]
 #   cpe = "vendor:product"          # escaped as in CPE names
@@ -47,6 +58,8 @@
 #                                   # this product only (other inferred
 #                                   # products stop matching them)
 #   publishers = ["Publisher Inc."] # accepted besides the CPE vendor
+#   platforms = ["windows"]         # where it is matched, instead of the one
+#                                   # platform its CPE names are for (or both)
 #   name = "Display Name"
 #   disabled = true                 # stop matching (false positives)
 #   years = "skip"                  # as for products: version bounds that
@@ -61,10 +74,15 @@
 # Windows releases are not listed either: they are derived from Microsoft's
 # CVE records ("Windows 11 Version 24H2" with 10.0.26100.x builds).
 #
-# Not curated yet, because their records cannot be compared with what
-# endpoints report: Zoom ("see references" instead of versions), the Python
-# Windows installer (DisplayVersion 3.12.4150.0 encodes the release level)
-# and Visual Studio (MSRC 17.14.42 against installer builds 17.14.36xxx).
+# Not covered, because their records cannot be compared with what endpoints
+# report: the Python Windows installer (DisplayVersion 3.12.4150.0 encodes
+# the release level), Visual Studio (MSRC 17.14.42 against installer builds
+# 17.14.36xxx), SQL Server Management Studio (20.2.1 against 20.2.37.0),
+# Citrix Workspace (2405 against 24.5.0.131), the OpenJDK builds (Oracle
+# names the last affected release, 17.0.15, which Temurin reports with its
+# build as 17.0.15.6) and Ichitaro (named by year). Slack, Sakura Editor and
+# CubePDF have no record with versions. Zoom's own records say "see
+# references": NVD's ranges are used ([[override]] below).
 
 [[product]]
 key = "macos"
@@ -75,7 +93,17 @@ years = "skip"
 # Apple's records of 2020 to 2022 list iOS, watchOS and tvOS versions under
 # macOS ("below 15.1" in 2021).
 released = [[10, 2001], [11, 2020], [12, 2021], [13, 2022], [14, 2023], [15, 2024], [26, 2025], [27, 2026]]
+# WebKit fixes reach the releases before the newest as a Safari update: a
+# patched macOS 15 with Safari 26.2 has what "macOS below 26.2" fixed.
+updated_by = ["safari"]
 match = [{ type = "macos" }]
+
+[[product]]
+key = "safari"
+name = "Safari"
+cve = [{ vendor = "Apple", product = "Safari" }]
+cpe = ["apple:safari"]
+match = [{ type = "software", platform = "macos", package_names = ["com.apple.Safari"] }]
 
 [[product]]
 key = "google-chrome"
@@ -94,8 +122,10 @@ cve = [{ vendor = "Microsoft", product = "Microsoft Edge (Chromium-based)" }]
 # Extended Stable installs report the same program with builds of the
 # previous major version, which MSRC lists under a name of their own.
 msrc = ["Microsoft Edge (Chromium-based)", "Microsoft Edge (Chromium-based) Extended Stable"]
+# The WebView2 Runtime is the same engine under the same build numbers,
+# installed and updated on its own.
 match = [
-    { type = "software", platform = "windows", sources = ["registry"], names = ["Microsoft Edge"], publishers = ["Microsoft"] },
+    { type = "software", platform = "windows", sources = ["registry"], names = ["Microsoft Edge", "Microsoft Edge WebView2 Runtime"], publishers = ["Microsoft"] },
     { type = "software", platform = "macos", package_names = ["com.microsoft.edgemac"] },
 ]
 
@@ -253,6 +283,9 @@ cve = [
 cpe = ["adobe:acrobat_reader_dc"]
 # Records of 2019-2021 write 20.013.20074 as "2020.013.20074".
 years = "short"
+# Adobe's records bound the classic track ("up to 20.005.30514"); the
+# continuous track that endpoints run is in NVD's ranges.
+add_nvd_ranges = true
 match = [
     { type = "software", platform = "windows", sources = ["registry"], names = ["Adobe Acrobat Reader*", "Adobe Acrobat (64-bit)"], publishers = ["Adobe"] },
     { type = "software", platform = "macos", package_names = ["com.adobe.Reader"] },
@@ -328,7 +361,8 @@ match = [
 key = "git"
 name = "Git"
 cve = [{ vendor = "git", product = "git" }]
-cpe = ["git-scm:git"]
+# Records of Git for Windows alone, and Git records under an older CPE name.
+cpe = ["git-scm:git", "git:git", "gitforwindows:git", "git_for_windows_project:git_for_windows"]
 match = [
     { type = "software", platform = "windows", sources = ["registry"], names = ["Git"], publishers = ["The Git Development Community"] },
 ]
@@ -338,6 +372,9 @@ key = "nodejs"
 name = "Node.js"
 cve = [{ vendor = "NodeJS", product = "Node" }]
 cpe = ["nodejs:node.js"]
+# Records since 2025 list the newest affected release of each supported line
+# ("22.22.3", "24.16.0") and nothing else.
+latest_of_major = true
 match = [
     { type = "software", platform = "windows", sources = ["registry"], names = ["Node.js*"] },
 ]
@@ -347,6 +384,10 @@ match = [
 cpe = "python:python"
 # The Windows installer's DisplayVersion (3.12.4150.0) encodes the release
 # level, so 3.12.4 would compare as newer than every 3.12 fix.
+disabled = true
+
+[[override]]
+cpe = "python_software_foundation:python"
 disabled = true
 
 # "windows" is no vendor: Microsoft's Media Player would be this product.
@@ -368,9 +409,49 @@ years = "skip"
 cpe = "microsoft:powerpoint"
 years = "skip"
 
+# Most of its records with versions are those of Outlook for Mac ("before
+# 16.93"), and on Windows the only program of the name is the new Outlook app
+# (1.2024.619.100), which every one of them would count as affected. That
+# app's one record (CVE-2024-20670, fixed in 1.2023.0322.0100) is given up.
 [[override]]
 cpe = "microsoft:outlook"
 years = "skip"
+platforms = ["macos"]
+
+# An archiver of 2005 ("5.21j"), not the Arc browser.
+[[override]]
+cpe = "arc:arc"
+disabled = true
+
+[[override]]
+cpe = "arc_project:arc"
+disabled = true
+
+# The Arc browser: one record gives the day of a server-side fix as the
+# version ("2024-08-26"), the other is about Arc for Windows (1.26.1; the
+# macOS app counts its own versions).
+[[override]]
+cpe = "the_browser_company:arc"
+years = "skip"
+
+[[override]]
+cpe = "thebrowser:arc"
+publishers = ["The Browser Company"]
+platforms = ["windows"]
+
+# Their CPE names in the dictionary are for one system only, their records
+# are for both.
+[[override]]
+cpe = "cisco:webex_player"
+platforms = ["windows", "macos"]
+
+[[override]]
+cpe = "sophos:intercept_x"
+platforms = ["windows", "macos"]
+
+[[override]]
+cpe = "watchguard:mobile_vpn_with_ssl"
+platforms = ["windows", "macos"]
 
 # Program names that differ from the CPE dictionary's titles.
 # The Store app "Notepad" is Windows Notepad, not the Notepad-- project.
@@ -386,9 +467,98 @@ names = ["Opera Stable", "Opera"]
 cpe = "cisco:secure_client"
 names = ["Cisco Secure Client - AnyConnect VPN", "Cisco Secure Client"]
 
+# The Zoom desktop client: "Zoom Client for Meetings" until 2023, then "Zoom
+# Desktop Client", now "Zoom Workplace Desktop App", each under a CPE name of
+# its own. The program is "Zoom Workplace (64-bit)" or "Zoom" on Windows and
+# "zoom.us" on macOS.
 [[override]]
 cpe = "zoom:zoom"
-names = ["zoom.us", "Zoom Workplace"]
+names = ["zoom.us", "Zoom Workplace", "Zoom"]
+
+[[override]]
+cpe = "zoom:meetings"
+names = ["zoom.us", "Zoom Workplace", "Zoom"]
+
+[[override]]
+cpe = "zoom:workplace_desktop"
+names = ["zoom.us", "Zoom Workplace", "Zoom"]
+
+# TeamViewer's full client: also "TeamViewer Remote" and "full client" in
+# its records. Those of the full client and the host are about Windows.
+[[override]]
+cpe = "teamviewer:teamviewer"
+names = ["TeamViewer"]
+
+[[override]]
+cpe = "teamviewer:remote"
+names = ["TeamViewer"]
+
+[[override]]
+cpe = "teamviewer:full_client"
+names = ["TeamViewer"]
+platforms = ["windows"]
+
+[[override]]
+cpe = "teamviewer:host"
+platforms = ["windows"]
+
+# FortiClient: Fortinet's records name the Windows and the macOS client
+# apart since 2024. "FortiClient VPN" is the same client with only the VPN
+# enabled, under the same versions.
+[[override]]
+cpe = "fortinet:forticlient"
+names = ["FortiClient", "FortiClient VPN"]
+
+[[override]]
+cpe = "fortinet:forticlientwindows"
+names = ["FortiClient", "FortiClient VPN"]
+platforms = ["windows"]
+
+[[override]]
+cpe = "fortinet:forticlientmac"
+names = ["FortiClient"]
+platforms = ["macos"]
+
+[[override]]
+cpe = "forticlient:forticlient"
+names = ["FortiClient"]
+publishers = ["Fortinet"]
+
+# .NET: "Microsoft .NET Runtime - 8.0.11 (x64)" and "Microsoft Windows
+# Desktop Runtime - 8.0.11 (x64)", which contains the former, report
+# 8.0.11.34221. The SDK counts its own versions (8.0.404).
+[[override]]
+cpe = "microsoft:.net"
+names = ["Microsoft .NET Runtime", "Microsoft Windows Desktop Runtime"]
+platforms = ["windows"]
+
+# "Microsoft ASP.NET Core 8.0.11 - Shared Framework (x64)".
+[[override]]
+cpe = "microsoft:asp.net_core"
+names = ["Microsoft ASP.NET Core Shared Framework"]
+platforms = ["windows"]
+
+# The Windows installers name the release line: "PostgreSQL 16" (16.4-1) and
+# "Apache Tomcat 9.0 Tomcat9 (remove only)" with the default service name.
+# Add each new line.
+[[override]]
+cpe = "postgresql:postgresql"
+names = [
+    "PostgreSQL 10", "PostgreSQL 11", "PostgreSQL 12", "PostgreSQL 13", "PostgreSQL 14", "PostgreSQL 15",
+    "PostgreSQL 16", "PostgreSQL 17", "PostgreSQL 18", "PostgreSQL 19",
+]
+
+[[override]]
+cpe = "apache:tomcat"
+names = [
+    "Apache Tomcat Tomcat7", "Apache Tomcat Tomcat8", "Apache Tomcat Tomcat9", "Apache Tomcat Tomcat10",
+    "Apache Tomcat Tomcat11", "Apache Tomcat Tomcat12",
+]
+
+# "Tera Term 5.2".
+[[override]]
+cpe = "tera_term_project:tera_term"
+names = ["Tera Term"]
 
 [[override]]
 cpe = "iterm2:iterm2"

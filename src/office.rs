@@ -13,12 +13,19 @@
 use crate::catalog::Catalog;
 use crate::feed::{Affected, Span, VersionScheme};
 use crate::sources::OfficeCve;
-use anyhow::Result;
-use chrono::NaiveDate;
+use anyhow::{bail, Result};
+use chrono::{Duration, NaiveDate, Utc};
 use std::{collections::BTreeMap, path::Path};
 
 pub const RELEASE_NOTES_URL: &str =
     "https://learn.microsoft.com/en-us/officeupdates/microsoft365-apps-security-updates";
+/// How long the cached page may stand in for a download that keeps failing.
+const FALLBACK_DAYS: i64 = 7;
+/// Patch Tuesdays are at most 35 days apart: a newest release older than
+/// this is reported, since the page was not updated or is no longer read
+/// in full, and one that missed two Patch Tuesdays stops the build.
+const NEWEST_RELEASE_REPORTED_DAYS: i64 = 40;
+const NEWEST_RELEASE_MAX_DAYS: i64 = 70;
 
 /// One monthly security release.
 #[derive(Debug, Clone, PartialEq)]
@@ -94,7 +101,8 @@ fn is_cve(line: &str) -> bool {
     })
 }
 
-pub fn parse(html: &str) -> Vec<Release> {
+/// Every dated section of the page, with the builds and CVEs it lists.
+fn sections(html: &str) -> Vec<Release> {
     let mut releases: Vec<Release> = Vec::new();
     for line in text_lines(html) {
         if let Ok(date) = NaiveDate::parse_from_str(&line, "%B %d, %Y") {
@@ -111,8 +119,34 @@ pub fn parse(html: &str) -> Vec<Release> {
             }
         }
     }
+    releases
+}
+
+/// A section the page no longer gives in the form read here: builds
+/// without CVEs or CVEs without builds.
+fn is_partial(release: &Release) -> bool {
+    release.builds.is_empty() != release.cves.is_empty()
+}
+
+pub fn parse(html: &str) -> Vec<Release> {
+    let mut releases = sections(html);
     releases.retain(|release| !release.builds.is_empty() && !release.cves.is_empty());
     releases
+}
+
+/// What to report about the newest release read from the page as of
+/// `today`; an error once it is too old to be the page's real state.
+fn newest_release_report(releases: &[Release], today: NaiveDate) -> Result<Option<String>> {
+    let Some(newest) = releases.iter().map(|release| release.date).max() else {
+        bail!("No releases in the Microsoft 365 Apps security release notes");
+    };
+    let age = (today - newest).num_days();
+    let said = format!("the newest Microsoft 365 Apps release read from the notes is of {newest}");
+    if age > NEWEST_RELEASE_MAX_DAYS {
+        bail!("{said}, more than {NEWEST_RELEASE_MAX_DAYS} days ago: the page changed or is not updated");
+    }
+    Ok((age > NEWEST_RELEASE_REPORTED_DAYS)
+        .then(|| format!("{said}, more than {NEWEST_RELEASE_REPORTED_DAYS} days ago")))
 }
 
 fn build(major: u32, minor: &str) -> String {
@@ -127,11 +161,8 @@ fn listed(channels: &[String], label: &str) -> bool {
         .any(|channel| label.starts_with(channel.as_str()))
 }
 
-/// Versions a release leaves affected on the given channels: every build
-/// before the newest fixed build, except each line's fixed build and later.
-/// Builds of lines the release does not list (out of support, superseded)
-/// count as affected; newer lines (previews) as fixed.
-fn spans(release: &Release, channels: &[String]) -> Vec<Span> {
+/// The fixed build of each build line a release lists for the channels.
+fn fixed_builds(release: &Release, channels: &[String]) -> BTreeMap<u32, u32> {
     let mut fixed: BTreeMap<u32, u32> = BTreeMap::new();
     for (_, major, minor) in release
         .builds
@@ -143,6 +174,15 @@ fn spans(release: &Release, channels: &[String]) -> Vec<Span> {
         let entry = fixed.entry(*major).or_insert(*minor);
         *entry = (*entry).min(*minor);
     }
+    fixed
+}
+
+/// Versions a release leaves affected on the given channels: every build
+/// before the newest fixed build, except each line's fixed build and later.
+/// Builds of lines the release does not list (out of support, superseded)
+/// count as affected; newer lines (previews) as fixed.
+fn spans(release: &Release, channels: &[String]) -> Vec<Span> {
+    let fixed = fixed_builds(release, channels);
     let Some((&newest, &newest_minor)) = fixed.iter().next_back() else {
         return Vec::new();
     };
@@ -173,16 +213,10 @@ fn entry(cve: &str, product: &str, release: &Release, channels: &[String]) -> Op
     if spans.is_empty() {
         return None;
     }
-    let mut fixes: Vec<(u32, u32)> = release
-        .builds
+    // The builds the spans count from, newest lines first.
+    let fixed = fixed_builds(release, channels)
         .iter()
-        .filter(|(label, _, _)| listed(channels, label))
-        .map(|(_, major, minor)| (*major, *minor))
-        .collect();
-    fixes.sort_unstable_by(|a, b| b.cmp(a));
-    fixes.dedup_by_key(|(major, _)| *major);
-    let fixed = fixes
-        .iter()
+        .rev()
         .take(3)
         .map(|(major, minor)| format!("{major}.{minor}"))
         .collect::<Vec<_>>()
@@ -270,7 +304,10 @@ pub fn affected(catalog: &Catalog, releases: &[Release], msrc: &[OfficeCve]) -> 
 }
 
 /// Fixes from the release notes, read from the cached copy when offline;
-/// offline runs without a cached copy skip them.
+/// offline runs without a cached copy skip them. The build stops when the
+/// page could not be downloaded for `FALLBACK_DAYS`, or when its newest
+/// release is older than `NEWEST_RELEASE_MAX_DAYS`: Microsoft publishes
+/// every month, so the page moved or is no longer read as it is laid out.
 pub async fn update(
     client: &reqwest::Client,
     cache: &Path,
@@ -283,10 +320,26 @@ pub async fn update(
         eprintln!("warning: no cached Microsoft 365 Apps release notes");
         return Ok(Vec::new());
     }
-    let html = crate::sources::cached(client, RELEASE_NOTES_URL, &path, offline).await?;
-    let releases = parse(&String::from_utf8_lossy(&html));
+    let max_age = Duration::days(FALLBACK_DAYS);
+    let (html, _) =
+        crate::sources::cached_within(client, RELEASE_NOTES_URL, &path, offline, max_age).await?;
+    let html = String::from_utf8_lossy(&html);
+    for section in sections(&html).iter().filter(|section| is_partial(section)) {
+        eprintln!(
+            "warning: Microsoft 365 Apps release notes of {}: {} builds and {} CVEs read; left out",
+            section.date,
+            section.builds.len(),
+            section.cves.len()
+        );
+    }
+    let releases = parse(&html);
     if releases.is_empty() {
-        anyhow::bail!("No releases in the Microsoft 365 Apps security release notes");
+        bail!("No releases in the Microsoft 365 Apps security release notes");
+    }
+    if !offline {
+        if let Some(report) = newest_release_report(&releases, Utc::now().date_naive())? {
+            eprintln!("warning: {report}");
+        }
     }
     let affected = affected(catalog, &releases, msrc);
     let listed: std::collections::HashSet<&str> = releases
@@ -382,6 +435,44 @@ Office LTSC 2021 Volume Licensed: Version 2108 (Build 14334.20974)</p>
         ] {
             assert_eq!(entry.affects(version), Some(affected), "{version}");
         }
+    }
+
+    #[test]
+    fn the_fixed_text_names_the_builds_the_spans_count_from() {
+        let releases = parse(PAGE);
+        let entry = entry("CVE-2026-97004", "office", &releases[0], &channels()).unwrap();
+        // Line 20228 has two builds: the earlier one fixes, as in the spans.
+        assert_eq!(
+            entry.fixed.as_deref(),
+            Some("20430.20182, 20326.20232, 20228.20274")
+        );
+        for build in ["16.0.20430.20182", "16.0.20326.20232", "16.0.20228.20274"] {
+            assert_eq!(entry.affects(build), Some(false), "{build}");
+        }
+        assert_eq!(entry.affects("16.0.20228.20273"), Some(true));
+    }
+
+    #[test]
+    fn a_page_that_stopped_changing_is_reported_then_refused() {
+        let releases = parse(PAGE);
+        let day = |month, day| NaiveDate::from_ymd_opt(2026, month, day).unwrap();
+        // The newest release is of October 13.
+        assert_eq!(newest_release_report(&releases, day(11, 10)).unwrap(), None);
+        let late = newest_release_report(&releases, day(11, 23)).unwrap();
+        assert!(late.unwrap().contains("2026-10-13"));
+        assert!(newest_release_report(&releases, day(12, 23)).is_err());
+        assert!(newest_release_report(&[], day(10, 13)).is_err());
+        // A section that lost its CVEs or its builds is told apart from a
+        // heading without either.
+        let page = "<h2>March 10, 2026</h2><p>Current Channel: Version 2602 (Build 19725.20100)</p>
+<h2>February 10, 2026</h2><p>CVE-2026-1</p><h2>January 13, 2026</h2><p>Nothing.</p>";
+        let partial: Vec<NaiveDate> = sections(page)
+            .iter()
+            .filter(|section| is_partial(section))
+            .map(|section| section.date)
+            .collect();
+        assert_eq!(partial, [day(3, 10), day(2, 10)]);
+        assert!(parse(page).is_empty());
     }
 
     #[test]

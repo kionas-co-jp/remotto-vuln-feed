@@ -1,7 +1,7 @@
 //! Product catalog (catalog.toml): curated products with their endpoint
 //! matchers and CVE selectors, and overrides of products inferred from CPE
 //! names.
-use crate::feed::{Confidence, Matcher, Product};
+use crate::feed::{Confidence, Matcher, Platform, Product};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::path::Path;
@@ -77,6 +77,19 @@ pub struct Entry {
     pub esr_lines: bool,
     #[serde(default)]
     pub cpe: Vec<String>,
+    /// A single version the CNA lists is the newest affected release of its
+    /// major line, and the earlier releases of that line are affected too
+    /// (`crate::cvelist::extend_to_major_lines`).
+    #[serde(default)]
+    pub latest_of_major: bool,
+    /// The CNA describes one release track and NVD, under this product's
+    /// CPE names, the other: NVD's ranges are always added to the CNA's.
+    #[serde(default)]
+    pub add_nvd_ranges: bool,
+    /// Keys of products that update a part of this one on its older release
+    /// lines: see `crate::cvelist::start_at_named_lines`.
+    #[serde(default)]
+    pub updated_by: Vec<String>,
     #[serde(default)]
     pub msrc: Vec<String>,
     #[serde(default)]
@@ -102,6 +115,11 @@ pub struct Override {
     /// Publishers accepted instead of the CPE vendor.
     #[serde(default)]
     pub publishers: Vec<String>,
+    /// Where the product is matched, instead of the platform its CPE names
+    /// are for (`translate`): a program of the same name on the other
+    /// platform is something else, or its versions are numbered differently.
+    #[serde(default)]
+    pub platforms: Vec<Platform>,
     /// Stop matching the product, e.g. after false positives.
     #[serde(default)]
     pub disabled: bool,
@@ -220,6 +238,11 @@ impl Catalog {
 
     /// How the product claiming a CPE "vendor:product", curated or inferred,
     /// reads version bounds that start with a year.
+    /// The curated product of `key`; None for inferred products.
+    pub fn product(&self, key: &str) -> Option<&Entry> {
+        self.products.iter().find(|entry| entry.key == key)
+    }
+
     pub fn years(&self, vendor_product: &str) -> Years {
         match self.curated_cpe(vendor_product) {
             Some(entry) => entry.years,
