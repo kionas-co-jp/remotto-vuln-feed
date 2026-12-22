@@ -784,20 +784,40 @@ fn linux_release_of(key: &str) -> Option<&str> {
     matches!(product.split(':').next(), Some("deb" | "rpm")).then(|| &product[..package])
 }
 
+/// "CVE-1" of the entry "affected:CVE-1|deb:ubuntu:20.04:curl".
+fn affected_cve_of(key: &str) -> Option<&str> {
+    Some(key.strip_prefix("affected:")?.split_once('|')?.0)
+}
+
 /// How many affected entries a channel had and how many of them are gone.
-/// Those of a Linux release that left the channel altogether are not
-/// counted as gone: its distribution stopped issuing advisories for it.
+/// Not counted as gone, since a truncated download drops whole advisories:
+/// - those of a Linux release that left the channel altogether (its
+///   distribution stopped issuing advisories for it);
+/// - those of a CVE the release still has entries for: the advisory was
+///   read and no longer names the package, as when Ubuntu marked a kernel
+///   flavour "not-affected" in 3,400 CVEs at once.
 fn lost_entries(previous: &Published, current: &Published) -> (usize, usize) {
-    let releases: BTreeSet<&str> = current
-        .0
-        .keys()
-        .filter_map(|key| linux_release_of(key))
-        .collect();
+    let mut releases: BTreeSet<&str> = BTreeSet::new();
+    let mut advisories: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for key in current.0.keys() {
+        let Some(release) = linux_release_of(key) else {
+            continue;
+        };
+        releases.insert(release);
+        if let Some(cve) = affected_cve_of(key) {
+            advisories.insert((cve, release));
+        }
+    }
     let entries = previous.0.keys().filter(|key| key.starts_with("affected:"));
     let lost = entries
         .clone()
         .filter(|key| !current.0.contains_key(*key))
-        .filter(|key| linux_release_of(key).is_none_or(|release| releases.contains(release)))
+        .filter(|key| match (linux_release_of(key), affected_cve_of(key)) {
+            (Some(release), Some(cve)) => {
+                releases.contains(release) && !advisories.contains(&(cve, release))
+            }
+            _ => true,
+        })
         .count();
     (entries.count(), lost)
 }
@@ -2255,6 +2275,27 @@ mod tests {
         let main = published(&linux_records("google-chrome", 0..500));
         let less = published(&linux_records("google-chrome", 0..200));
         assert_eq!(lost_entries(&main, &less), (500, 300));
+    }
+
+    #[test]
+    fn packages_a_release_still_has_advisories_for_were_triaged_again() {
+        // Ubuntu marked a kernel flavour "not-affected" in 3,400 CVEs whose
+        // advisories still name the other kernels of the release.
+        let mut before = linux_records("deb:ubuntu:26.04:linux", 0..400);
+        before.extend(linux_records("deb:ubuntu:26.04:linux-gcp-nvidia", 0..400));
+        let before = published(&before);
+        let after = published(&linux_records("deb:ubuntu:26.04:linux", 0..400));
+        assert_eq!(lost_entries(&before, &after), (800, 0));
+
+        // Advisories gone altogether are what a truncated download leaves.
+        let after = published(&linux_records("deb:ubuntu:26.04:linux", 0..300));
+        assert_eq!(lost_entries(&before, &after), (800, 200));
+
+        // An advisory that names the package in another release only does
+        // not vouch for this one.
+        let mut after = linux_records("deb:ubuntu:24.04:linux", 0..400);
+        after.extend(linux_records("deb:ubuntu:26.04:linux", 0..1));
+        assert_eq!(lost_entries(&before, &published(&after)), (800, 798));
     }
 
     #[test]
