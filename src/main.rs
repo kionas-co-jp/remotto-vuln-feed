@@ -772,9 +772,21 @@ const MAX_SHRINK_PERCENT: usize = 2;
 /// Losses up to this many are not judged: a young release has few entries.
 const MIN_SHRINK: usize = 100;
 
+/// The largest share of a channel's affected entries that one run may take
+/// away whatever became of their advisories. A distribution that triaged
+/// many CVEs at once took 3.6% (Ubuntu 14.04: 390 kernel CVEs) and 2.1%
+/// (Ubuntu 26.04: a kernel flavour in 3,400 CVEs). A release read in part
+/// loses more: the packages Ubuntu lists under Pro alone are 19% to 75% of
+/// the entries of 14.04 to 20.04.
+const MAX_GONE_PERCENT: usize = 10;
+
+fn exceeds(before: usize, lost: usize, percent: usize) -> bool {
+    lost > MIN_SHRINK && lost * 100 > before * percent
+}
+
 /// Whether losing `lost` of `before` entries is more than a run may remove.
 pub fn shrunk(before: usize, lost: usize) -> bool {
-    lost > MIN_SHRINK && lost * 100 > before * MAX_SHRINK_PERCENT
+    exceeds(before, lost, MAX_SHRINK_PERCENT)
 }
 
 /// "deb:ubuntu:20.04" of the Linux entry "affected:CVE-1|deb:ubuntu:20.04:curl".
@@ -789,14 +801,87 @@ fn affected_cve_of(key: &str) -> Option<&str> {
     Some(key.strip_prefix("affected:")?.split_once('|')?.0)
 }
 
+/// "deb:ubuntu" of the release "deb:ubuntu:20.04".
+fn distribution_of(release: &str) -> &str {
+    release
+        .rsplit_once(':')
+        .map_or(release, |(distro, _)| distro)
+}
+
+/// The CVEs that Debian's and Ubuntu's advisories name, as (CVE,
+/// "deb:ubuntu"). They keep one advisory per CVE, listing every release it
+/// affects: a CVE with an entry in any release, published or not, is one
+/// whose advisory was read (or, rarely, one that another advisory refers
+/// to). The RPM distributions publish an erratum per update, so the erratum
+/// of one release says nothing of another's.
+fn named_cves(linux: &BTreeMap<(String, String), Vec<feed::Span>>) -> BTreeSet<(&str, &str)> {
+    let mut named = BTreeSet::new();
+    // Inserted one by one: collected, the millions of keys are held at once.
+    named.extend(
+        linux
+            .keys()
+            .filter(|(_, product)| product.starts_with("deb:"))
+            .filter_map(|(cve, product)| {
+                let release = &product[..product.match_indices(':').nth(2)?.0];
+                Some((cve.as_str(), distribution_of(release)))
+            }),
+    );
+    named
+}
+
+/// What became of the affected entries a channel had.
+#[derive(Debug, PartialEq)]
+struct Losses {
+    before: usize,
+    /// Gone with their advisories, as far as the channel can tell.
+    unread: usize,
+    /// All that are gone from the releases still in the channel.
+    gone: usize,
+}
+
+impl Losses {
+    /// Fails when more is gone than a run may remove.
+    fn check(&self, channel: &str) -> Result<()> {
+        let Losses {
+            before,
+            unread,
+            gone,
+        } = self;
+        if shrunk(*before, *unread) {
+            bail!(
+                "{channel}: {unread} of {before} affected entries are gone; nothing more is \
+                 published. Run with --allow-shrink if the sources really dropped them."
+            );
+        }
+        if exceeds(*before, *gone, MAX_GONE_PERCENT) {
+            bail!(
+                "{channel}: {gone} of {before} affected entries are gone, {unread} of them \
+                 with their advisories; nothing more is published. Run with --allow-shrink \
+                 if the distribution really dropped them."
+            );
+        }
+        Ok(())
+    }
+}
+
 /// How many affected entries a channel had and how many of them are gone.
-/// Not counted as gone, since a truncated download drops whole advisories:
-/// - those of a Linux release that left the channel altogether (its
-///   distribution stopped issuing advisories for it);
+/// Those of a Linux release that left the channel altogether (its
+/// distribution stopped issuing advisories for it) are not counted at all.
+/// Not counted as unread, since a truncated download drops whole advisories:
 /// - those of a CVE the release still has entries for: the advisory was
 ///   read and no longer names the package, as when Ubuntu marked a kernel
-///   flavour "not-affected" in 3,400 CVEs at once.
-fn lost_entries(previous: &Published, current: &Published) -> (usize, usize) {
+///   flavour "not-affected" in 3,400 CVEs at once;
+/// - those of a CVE in `named`: the advisory was read and no longer names
+///   the release, as when Ubuntu published 390 kernel CVEs for every
+///   release and marked the kernels of 14.04 "not-affected" two days later.
+///
+/// A release read in part (its packages under another ecosystem name, say)
+/// looks the same as those two, which is why `gone` has a limit of its own.
+fn lost_entries(
+    previous: &Published,
+    current: &Published,
+    named: &BTreeSet<(&str, &str)>,
+) -> Losses {
     let mut releases: BTreeSet<&str> = BTreeSet::new();
     let mut advisories: BTreeSet<(&str, &str)> = BTreeSet::new();
     for key in current.0.keys() {
@@ -808,18 +893,30 @@ fn lost_entries(previous: &Published, current: &Published) -> (usize, usize) {
             advisories.insert((cve, release));
         }
     }
-    let entries = previous.0.keys().filter(|key| key.starts_with("affected:"));
-    let lost = entries
-        .clone()
-        .filter(|key| !current.0.contains_key(*key))
-        .filter(|key| match (linux_release_of(key), affected_cve_of(key)) {
-            (Some(release), Some(cve)) => {
-                releases.contains(release) && !advisories.contains(&(cve, release))
-            }
-            _ => true,
-        })
-        .count();
-    (entries.count(), lost)
+    let mut losses = Losses {
+        before: 0,
+        unread: 0,
+        gone: 0,
+    };
+    for key in previous.0.keys().filter(|key| key.starts_with("affected:")) {
+        losses.before += 1;
+        if current.0.contains_key(key) {
+            continue;
+        }
+        let (ended, read) = match (linux_release_of(key), affected_cve_of(key)) {
+            (Some(release), Some(cve)) => (
+                !releases.contains(release),
+                advisories.contains(&(cve, release))
+                    || named.contains(&(cve, distribution_of(release))),
+            ),
+            _ => (false, false),
+        };
+        if !ended {
+            losses.gone += 1;
+            losses.unread += usize::from(!read);
+        }
+    }
+    losses
 }
 
 fn file_ref(path: &str, bytes: &[u8]) -> FileRef {
@@ -841,6 +938,8 @@ struct Run<'a> {
     new_lineage: bool,
     keep_deltas: usize,
     allow_shrink: bool,
+    /// See `named_cves`.
+    named_cves: &'a BTreeSet<(&'a str, &'a str)>,
 }
 
 impl Run<'_> {
@@ -882,13 +981,8 @@ impl Run<'_> {
             );
         }
         let previous = Published::read(&published_path)?;
-        let (before, lost) = lost_entries(&previous, &current);
-        if !self.allow_shrink && shrunk(before, lost) {
-            bail!(
-                "{}: {lost} of {before} affected entries are gone; nothing more is published. \
-                 Run with --allow-shrink if the sources really dropped them.",
-                layout.channel
-            );
+        if !self.allow_shrink {
+            lost_entries(&previous, &current, self.named_cves).check(layout.channel)?;
         }
         let changes = delta_ops(&previous, &current, &records);
         drop(previous);
@@ -1403,6 +1497,7 @@ async fn build(args: BuildArgs) -> Result<()> {
     }
 
     let release = state.release.or(state.version).unwrap_or(0) + 1;
+    let named_cves = named_cves(&gathered.linux);
     let run = Run {
         key: &key,
         out: &args.out,
@@ -1415,6 +1510,7 @@ async fn build(args: BuildArgs) -> Result<()> {
         new_lineage: args.new_lineage,
         keep_deltas: args.keep_deltas,
         allow_shrink: args.allow_shrink,
+        named_cves: &named_cves,
     };
     let sources = CveSources::of(&gathered);
     let mut changed = false;
@@ -2227,6 +2323,14 @@ mod tests {
             .collect()
     }
 
+    fn lost(before: usize, unread: usize, gone: usize) -> Losses {
+        Losses {
+            before,
+            unread,
+            gone,
+        }
+    }
+
     fn published(records: &BTreeMap<String, Record>) -> Published {
         Published(
             records
@@ -2260,6 +2364,7 @@ mod tests {
         assert_eq!(linux_release_of("affected:CVE-1|cpe:haxx:curl"), None);
         assert_eq!(linux_release_of("cve:CVE-1"), None);
 
+        let none = BTreeSet::new();
         let mut before = linux_records("deb:ubuntu:20.04:curl", 0..400);
         before.extend(linux_records("deb:ubuntu:24.04:curl", 0..600));
         before.insert("cve:CVE-2026-1".into(), cve("CVE-2026-1"));
@@ -2267,41 +2372,101 @@ mod tests {
         // Entries gone from a release that is still there are lost...
         let mut after = linux_records("deb:ubuntu:20.04:curl", 0..400);
         after.extend(linux_records("deb:ubuntu:24.04:curl", 0..450));
-        assert_eq!(lost_entries(&before, &published(&after)), (1000, 150));
+        assert_eq!(
+            lost_entries(&before, &published(&after), &none),
+            lost(1000, 150, 150)
+        );
         // ...those of a release that ended are not.
         let after = published(&linux_records("deb:ubuntu:24.04:curl", 0..590));
-        assert_eq!(lost_entries(&before, &after), (1000, 10));
+        assert_eq!(lost_entries(&before, &after, &none), lost(1000, 10, 10));
         // A channel of other products counts every entry.
         let main = published(&linux_records("google-chrome", 0..500));
         let less = published(&linux_records("google-chrome", 0..200));
-        assert_eq!(lost_entries(&main, &less), (500, 300));
+        assert_eq!(lost_entries(&main, &less, &none), lost(500, 300, 300));
     }
 
     #[test]
     fn packages_a_release_still_has_advisories_for_were_triaged_again() {
         // Ubuntu marked a kernel flavour "not-affected" in 3,400 CVEs whose
         // advisories still name the other kernels of the release.
+        let none = BTreeSet::new();
         let mut before = linux_records("deb:ubuntu:26.04:linux", 0..400);
         before.extend(linux_records("deb:ubuntu:26.04:linux-gcp-nvidia", 0..400));
         let before = published(&before);
         let after = published(&linux_records("deb:ubuntu:26.04:linux", 0..400));
-        assert_eq!(lost_entries(&before, &after), (800, 0));
+        assert_eq!(lost_entries(&before, &after, &none), lost(800, 0, 400));
 
         // Advisories gone altogether are what a truncated download leaves.
         let after = published(&linux_records("deb:ubuntu:26.04:linux", 0..300));
-        assert_eq!(lost_entries(&before, &after), (800, 200));
+        assert_eq!(lost_entries(&before, &after, &none), lost(800, 200, 500));
 
-        // An advisory that names the package in another release only does
-        // not vouch for this one.
+        // Entries of another release in the channel say nothing by
+        // themselves: whether the advisory was read is in `named_cves`.
         let mut after = linux_records("deb:ubuntu:24.04:linux", 0..400);
         after.extend(linux_records("deb:ubuntu:26.04:linux", 0..1));
-        assert_eq!(lost_entries(&before, &published(&after)), (800, 798));
+        assert_eq!(
+            lost_entries(&before, &published(&after), &none),
+            lost(800, 798, 799)
+        );
+    }
+
+    fn spans_of(products: &[(&str, u32)]) -> BTreeMap<(String, String), Vec<feed::Span>> {
+        products
+            .iter()
+            .map(|(product, number)| ((format!("CVE-2026-{number}"), product.to_string()), vec![]))
+            .collect()
+    }
+
+    #[test]
+    fn releases_an_advisory_no_longer_names_were_triaged_again() {
+        // Ubuntu published 390 kernel CVEs as "needs-triage" in every
+        // release and two days later marked the kernels of 14.04
+        // "not-affected": the CVEs left that release and stayed in others.
+        let before = published(&linux_records("deb:ubuntu:14.04:linux", 0..400));
+        let after = published(&linux_records("deb:ubuntu:14.04:linux", 0..10));
+        let elsewhere: Vec<(&str, u32)> = (0..400).map(|n| ("deb:ubuntu:24.04:linux", n)).collect();
+        let linux = spans_of(&elsewhere);
+        assert_eq!(
+            lost_entries(&before, &after, &named_cves(&linux)),
+            lost(400, 0, 390)
+        );
+
+        // Advisories gone from every release were not read.
+        let linux = spans_of(&elsewhere[..300]);
+        assert_eq!(
+            lost_entries(&before, &after, &named_cves(&linux)),
+            lost(400, 100, 390)
+        );
+
+        // Another distribution's advisory is another record.
+        let debian: Vec<(&str, u32)> = (0..400).map(|n| ("deb:debian:12:linux", n)).collect();
+        let linux = spans_of(&debian);
+        assert_eq!(
+            lost_entries(&before, &after, &named_cves(&linux)),
+            lost(400, 390, 390)
+        );
+    }
+
+    #[test]
+    fn errata_of_another_release_do_not_vouch_for_a_lost_one() {
+        // Red Hat, AlmaLinux and Rocky Linux publish an erratum per update:
+        // the one for release 8 is read whether or not the one for 9 was.
+        let before = published(&linux_records("rpm:rhel:9:kernel", 0..400));
+        let after = published(&linux_records("rpm:rhel:9:kernel", 0..10));
+        let elsewhere: Vec<(&str, u32)> = (0..400).map(|n| ("rpm:rhel:8:kernel", n)).collect();
+        let linux = spans_of(&elsewhere);
+        assert!(named_cves(&linux).is_empty());
+        assert_eq!(
+            lost_entries(&before, &after, &named_cves(&linux)),
+            lost(400, 390, 390)
+        );
     }
 
     #[test]
     fn a_channel_that_lost_many_entries_is_not_published() {
         let root = std::env::temp_dir().join(format!("vuln-feed-test-{}", uuid::Uuid::new_v4()));
         let key = RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let none = BTreeSet::new();
         let run = |allow_shrink: bool| Run {
             key: &key,
             out: &root,
@@ -2311,6 +2476,7 @@ mod tests {
             new_lineage: false,
             keep_deltas: 10,
             allow_shrink,
+            named_cves: &none,
         };
         let layout = Layout {
             channel: "linux-debian-12",
@@ -2349,6 +2515,64 @@ mod tests {
             .unwrap());
         assert_ne!(channel.feed_id, lineage);
         assert_eq!((channel.version, channel.deltas.len()), (Some(4), 0));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_release_may_lose_some_of_the_cves_its_distribution_still_names() {
+        let root = std::env::temp_dir().join(format!("vuln-feed-test-{}", uuid::Uuid::new_v4()));
+        let key = RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        // Every CVE stays in another release of Ubuntu.
+        let elsewhere: Vec<(&str, u32)> =
+            (0..2000).map(|n| ("deb:ubuntu:24.04:linux", n)).collect();
+        let linux = spans_of(&elsewhere);
+        let named = named_cves(&linux);
+        let none = BTreeSet::new();
+        let run = |named_cves, allow_shrink: bool| Run {
+            key: &key,
+            out: &root,
+            state: &root,
+            release_tag: None,
+            generated_at: Utc::now(),
+            new_lineage: false,
+            keep_deltas: 10,
+            allow_shrink,
+            named_cves,
+        };
+        let layout = Layout {
+            channel: "linux-ubuntu-14.04",
+            release: false,
+        };
+        let records = |count: u32| linux_records("deb:ubuntu:14.04:linux", 0..count);
+        let mut channel = ChannelState::default();
+        assert!(run(&named, false)
+            .publish(&layout, &mut channel, records(2000))
+            .unwrap());
+        // 6% of the entries: too many to lose with their advisories...
+        let error = run(&none, false)
+            .publish(&layout, &mut channel, records(1880))
+            .unwrap_err();
+        assert!(error.to_string().contains("120 of 2000"), "{error}");
+        // ...but the advisories are there, and no longer name the release.
+        assert!(run(&named, false)
+            .publish(&layout, &mut channel, records(1880))
+            .unwrap());
+        assert_eq!(channel.version, Some(2));
+        // A fifth of them: the release itself may have been read in part.
+        let error = run(&named, false)
+            .publish(&layout, &mut channel, records(1500))
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("380 of 1880"), "{message}");
+        assert!(
+            message.contains("0 of them with their advisories"),
+            "{message}"
+        );
+        assert_eq!(channel.version, Some(2));
+        assert!(run(&named, true)
+            .publish(&layout, &mut channel, records(1500))
+            .unwrap());
+        assert_eq!(channel.version, Some(3));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
